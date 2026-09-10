@@ -136,7 +136,7 @@ export default function App() {
   }
 
   const rows = dailyRows(audit.transfers);
-  if (auth === null) return <main className="login-shell"><div className="login-card"><p className="eyebrow">CIRCO / AUDIT</p><h1>Verificando sesión…</h1></div></main>;
+  if (auth === null) return notice ? <SessionError message={notice} retry={() => window.location.reload()} /> : <main className="login-shell"><div className="login-card"><p className="eyebrow">CIRCO / AUDIT</p><h1>Verificando sesión…</h1></div></main>;
   if (!auth.authenticated) return <LoginView configured={auth.configured} email={loginEmail} password={loginPassword} setEmail={setLoginEmail} setPassword={setLoginPassword} submit={signIn} busy={busy} notice={notice} />;
   return <>
     <header>
@@ -159,6 +159,10 @@ export default function App() {
 
 function LoginView({ configured, email, password, setEmail, setPassword, submit, busy, notice }: { configured: boolean; email: string; password: string; setEmail: (value: string) => void; setPassword: (value: string) => void; submit: (event: React.FormEvent<HTMLFormElement>) => void; busy: boolean; notice: string }) {
   return <main className="login-shell"><form className="login-card" onSubmit={submit}><p className="eyebrow">CIRCO / AUDIT</p><h1>Acceso seguro</h1><p>Ingresá para consultar y auditar los movimientos de HG.</p>{!configured && <div className="notice">Falta configurar <code>ADMIN_PASSWORD_HASH</code> en el servidor.</div>}{notice && <div className="notice">{notice}</div>}<label>Usuario<input value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="username" disabled={!configured} /></label><label>Contraseña<input value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete="current-password" disabled={!configured} /></label><button className="primary" disabled={busy || !configured}>{busy ? 'Ingresando…' : 'Ingresar'}</button></form></main>;
+}
+
+function SessionError({ message, retry }: { message: string; retry: () => void }) {
+  return <main className="login-shell"><div className="login-card"><p className="eyebrow">CIRCO / AUDIT</p><h1>No se pudo conectar</h1><p>{message}</p><button className="primary" onClick={retry}>Reintentar</button></div></main>;
 }
 
 function Filters({ from, to, query, onlyDeviation, setFrom, setTo, setQuery, setOnlyDeviation, apply, setPeriod }: { from: string; to: string; query: string; onlyDeviation: boolean; setFrom: (value: string) => void; setTo: (value: string) => void; setQuery: (value: string) => void; setOnlyDeviation: (value: boolean) => void; apply: () => void; setPeriod: () => void }) {

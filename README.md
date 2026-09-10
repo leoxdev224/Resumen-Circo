@@ -61,7 +61,7 @@ Desde Render, creá un Blueprint conectado a este repositorio y cargá como secr
 
 ## Deploy de demo en Vercel
 
-El repositorio también incluye una entrada `src/index.ts` para que Vercel detecte Express como una única Function. El build copia el frontend compilado a `public/`, que Vercel sirve como contenido estático.
+El repositorio también incluye una entrada `src/index.js` que carga el servidor compilado para que Vercel detecte Express como una única Function sin volver a compilar el workspace del frontend. El build copia el frontend compilado a `public/`, que Vercel sirve como contenido estático.
 
 En Vercel importá el repositorio y configurá estas variables de entorno en Production:
 

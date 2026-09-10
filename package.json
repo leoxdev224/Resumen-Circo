@@ -6,10 +6,11 @@
   "workspaces": ["server", "client"],
   "scripts": {
     "dev": "concurrently -k \"npm --workspace server run dev\" \"npm --workspace client run dev\"",
-    "build": "npm --workspace server run build && npm --workspace client run build",
+    "build": "npm --workspace server run build && npm --workspace client run build && npm run copy-client",
     "start": "npm --workspace server run start",
     "check": "npm --workspace server run check && npm --workspace client run check",
-    "admin:password": "node server/scripts/hash-admin-password.mjs"
+    "admin:password": "node server/scripts/hash-admin-password.mjs",
+    "copy-client": "node scripts/copy-client.mjs"
   },
   "dependencies": {
     "dotenv": "^17.4.2",

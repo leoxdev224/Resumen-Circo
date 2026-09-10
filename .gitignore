@@ -5,4 +5,5 @@ data/
 server/dist/
 client/*.tsbuildinfo
 client/dist/
+public/*
 .idea/

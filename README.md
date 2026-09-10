@@ -59,6 +59,21 @@ Para esta demo, el historial se guarda en el almacenamiento local del servicio. 
 
 Desde Render, creá un Blueprint conectado a este repositorio y cargá como secretos `HG_TOKEN` y `ADMIN_PASSWORD_HASH`. `ADMIN_EMAIL` ya queda definido como `adminhg@circo`. No agregues la contraseña en el repositorio.
 
+## Deploy de demo en Vercel
+
+El repositorio también incluye una entrada `src/index.ts` para que Vercel detecte Express como una única Function. El build copia el frontend compilado a `public/`, que Vercel sirve como contenido estático.
+
+En Vercel importá el repositorio y configurá estas variables de entorno en Production:
+
+```text
+HG_TOKEN
+ADMIN_EMAIL=adminhg@circo
+ADMIN_PASSWORD_HASH
+NODE_ENV=production
+```
+
+Esta modalidad es solo para demo: el store se ubica en `/tmp` cuando corre en Vercel y puede reiniciarse o perderse entre invocaciones. Para producción habrá que usar una base persistente. Vercel documenta que las aplicaciones Express se despliegan como una única Function y que los archivos estáticos deben servirse desde `public/`.
+
 ## Importar movimientos
 
 Se admite un CSV o JSON. Las columnas/campos más útiles son:

@@ -39,6 +39,26 @@ npm run check
 npm run build
 ```
 
+## Seguridad y acceso
+
+La aplicación requiere autenticación antes de mostrar datos, importar archivos, sincronizar HG o cambiar reglas. El usuario inicial es `adminhg@circo`. La contraseña no se guarda en texto plano: el servidor compara un hash `scrypt` y entrega una sesión temporal mediante una cookie `HttpOnly`.
+
+Para crear una contraseña aleatoria y obtener las variables que deben agregarse al `.env` de la raíz:
+
+```powershell
+npm run admin:password
+```
+
+El comando muestra una única contraseña aleatoria y su `ADMIN_PASSWORD_HASH`. Copiá ambos valores al `.env` local, junto con `ADMIN_EMAIL=adminhg@circo`, y reiniciá el servidor. No subas `.env` ni compartas la contraseña; `.env` está excluido de Git.
+
+## Deploy recomendado en Render
+
+La configuración de `render.yaml` prepara un único Web Service gratuito: compila el cliente React, inicia Express, sirve la interfaz y expone la API desde el mismo dominio. El endpoint público `/healthz` se usa para el health check y no requiere login.
+
+Para esta demo, el historial se guarda en el almacenamiento local del servicio. En el plan gratuito de Render ese filesystem es efímero: los datos pueden perderse al reiniciar, dormir o desplegar nuevamente. Antes de usarlo en producción hay que migrar el store a Postgres, una base externa o un disco persistente.
+
+Desde Render, creá un Blueprint conectado a este repositorio y cargá como secretos `HG_TOKEN` y `ADMIN_PASSWORD_HASH`. `ADMIN_EMAIL` ya queda definido como `adminhg@circo`. No agregues la contraseña en el repositorio.
+
 ## Importar movimientos
 
 Se admite un CSV o JSON. Las columnas/campos más útiles son:

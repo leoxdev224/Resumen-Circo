@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: circo-audit
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      - key: ADMIN_EMAIL
+        value: adminhg@circo
+      - key: HG_TOKEN
+        sync: false
+      - key: ADMIN_PASSWORD_HASH
+        sync: false

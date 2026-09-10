@@ -1,6 +1,6 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { getAudit, getConfig, getHealth, importTransfers, saveConfig, syncTransfers } from './api';
-import type { AccountSummary, AuditResponse, Config, Summary, Transfer } from './types';
+import { getAudit, getAuthStatus, getConfig, getHealth, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
+import type { AccountSummary, AuditResponse, AuthStatus, Config, Summary, Transfer } from './types';
 
 type View = 'summary' | 'daily' | 'transactions' | 'config';
 type Flow = { inbound: number; outbound: number };
@@ -75,13 +75,37 @@ export default function App() {
   const [to, setTo] = useState(initialDate);
   const [query, setQuery] = useState('');
   const [onlyDeviation, setOnlyDeviation] = useState(false);
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [loginEmail, setLoginEmail] = useState('adminhg@circo');
+  const [loginPassword, setLoginPassword] = useState('');
   const [apiReady, setApiReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const params = useMemo(() => { const value = new URLSearchParams(); if (from) value.set('from', from); if (to) value.set('to', to); if (query) value.set('q', query); if (onlyDeviation) value.set('onlyDeviation', '1'); return value; }, [from, to, query, onlyDeviation]);
   const load = useCallback(async () => { try { setAudit(await getAudit(params)); } catch (error) { setNotice((error as Error).message); } }, [params]);
 
-  useEffect(() => { void Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured))]).then(load).catch((error: Error) => setNotice(error.message)); }, [load]);
+  useEffect(() => {
+    let active = true;
+    void getAuthStatus().then((status) => {
+      if (!active) return;
+      setAuth(status);
+      if (!status.authenticated) return;
+      return Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured))]).then(load);
+    }).catch((error: Error) => { if (active) setNotice(error.message); });
+    return () => { active = false; };
+  }, [load]);
+
+  async function signIn(event: React.FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    try { setBusy(true); const status = await login(loginEmail, loginPassword); setAuth(status); setLoginPassword(''); await Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured))]); await load(); }
+    catch (error) { setNotice((error as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  async function signOut(): Promise<void> {
+    try { await logout(); setAuth({ configured: Boolean(auth?.configured), authenticated: false, email: null }); setAudit({ transfers: [], summary: emptySummary }); setApiReady(false); }
+    catch (error) { setNotice((error as Error).message); }
+  }
 
   async function upload(event: ChangeEvent<HTMLInputElement>): Promise<void> {
     const file = event.target.files?.[0];
@@ -112,11 +136,13 @@ export default function App() {
   }
 
   const rows = dailyRows(audit.transfers);
+  if (auth === null) return <main className="login-shell"><div className="login-card"><p className="eyebrow">CIRCO / AUDIT</p><h1>Verificando sesión…</h1></div></main>;
+  if (!auth.authenticated) return <LoginView configured={auth.configured} email={loginEmail} password={loginPassword} setEmail={setLoginEmail} setPassword={setLoginPassword} submit={signIn} busy={busy} notice={notice} />;
   return <>
     <header>
       <div className="brand"><b>C</b>circo<span>/audit</span></div>
       <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>{label}</button>)}</nav>
-      <div className={`status ${apiReady ? 'ready' : ''}`}><i /> {apiReady ? 'API lista' : 'Modo local'}</div>
+      <div className="header-actions"><span className="user-pill">{auth.email}</span><button className="link" onClick={() => void signOut()}>Salir</button><div className={`status ${apiReady ? 'ready' : ''}`}><i /> {apiReady ? 'API lista' : 'Modo local'}</div></div>
     </header>
     <main>
       <section className="hero"><div><p className="eyebrow">CONTROL FINANCIERO</p><h1>Comisiones claras,<br /><em>desvíos visibles.</em></h1><p>Un resumen simple de lo entrante, lo saliente y lo cobrado de más.</p></div><div className="actions"><button className="primary" disabled={busy} onClick={() => void sync()}>Sincronizar API</button><label className="button">Importar CSV / JSON<input hidden type="file" accept=".csv,.json" onChange={upload} /></label></div></section>
@@ -129,6 +155,10 @@ export default function App() {
       {view === 'config' && <ConfigView config={config} setConfig={setConfig} save={() => void updateRules()} busy={busy} />}
     </main>
   </>;
+}
+
+function LoginView({ configured, email, password, setEmail, setPassword, submit, busy, notice }: { configured: boolean; email: string; password: string; setEmail: (value: string) => void; setPassword: (value: string) => void; submit: (event: React.FormEvent<HTMLFormElement>) => void; busy: boolean; notice: string }) {
+  return <main className="login-shell"><form className="login-card" onSubmit={submit}><p className="eyebrow">CIRCO / AUDIT</p><h1>Acceso seguro</h1><p>Ingresá para consultar y auditar los movimientos de HG.</p>{!configured && <div className="notice">Falta configurar <code>ADMIN_PASSWORD_HASH</code> en el servidor.</div>}{notice && <div className="notice">{notice}</div>}<label>Usuario<input value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="username" disabled={!configured} /></label><label>Contraseña<input value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete="current-password" disabled={!configured} /></label><button className="primary" disabled={busy || !configured}>{busy ? 'Ingresando…' : 'Ingresar'}</button></form></main>;
 }
 
 function Filters({ from, to, query, onlyDeviation, setFrom, setTo, setQuery, setOnlyDeviation, apply, setPeriod }: { from: string; to: string; query: string; onlyDeviation: boolean; setFrom: (value: string) => void; setTo: (value: string) => void; setQuery: (value: string) => void; setOnlyDeviation: (value: boolean) => void; apply: () => void; setPeriod: () => void }) {

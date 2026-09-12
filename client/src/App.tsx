@@ -48,12 +48,14 @@ function exportCsv(transfers: Transfer[]): void {
   URL.revokeObjectURL(link.href);
 }
 
-function dailyRows(transfers: Transfer[]): Array<{ date: string; invoices: number; inbound: number; outbound: number; net: number; charged: number; expected: number; deviation: number }> {
-  const rows = new Map<string, { date: string; invoices: number; inbound: number; outbound: number; net: number; charged: number; expected: number; deviation: number }>();
+function dailyRows(transfers: Transfer[]): Array<{ date: string; account: string; invoices: number; inbound: number; outbound: number; net: number; charged: number; expected: number; deviation: number }> {
+  const rows = new Map<string, { date: string; account: string; invoices: number; inbound: number; outbound: number; net: number; charged: number; expected: number; deviation: number }>();
   for (const transfer of transfers) {
     const date = (transfer.periodStart || transfer.occurredAt).slice(0, 10);
+    const account = transfer.account || 'Sin cuenta';
     const values = flow(transfer);
-    const row = rows.get(date) ?? { date, invoices: 0, inbound: 0, outbound: 0, net: 0, charged: 0, expected: 0, deviation: 0 };
+    const key = `${date}::${account}`;
+    const row = rows.get(key) ?? { date, account, invoices: 0, inbound: 0, outbound: 0, net: 0, charged: 0, expected: 0, deviation: 0 };
     row.invoices += 1;
     row.inbound += values.inbound;
     row.outbound += values.outbound;
@@ -61,9 +63,9 @@ function dailyRows(transfers: Transfer[]): Array<{ date: string; invoices: numbe
     row.charged += transfer.globalFee;
     row.expected += transfer.expectedGlobalFee;
     row.deviation += transfer.deviation;
-    rows.set(date, row);
+    rows.set(key, row);
   }
-  return [...rows.values()].sort((a, b) => b.date.localeCompare(a.date));
+  return [...rows.values()].sort((a, b) => b.date.localeCompare(a.date) || a.account.localeCompare(b.account, 'es-AR'));
 }
 
 export default function App() {
@@ -124,15 +126,38 @@ export default function App() {
   }
 
   async function sync(): Promise<void> {
-    try { setBusy(true); const result = await syncTransfers(from, to); setNotice(`Sincronización terminada: ${result.received} facturas recibidas, ${result.inserted} nuevas.`); await load(); }
+    try { setBusy(true); const result = await syncTransfers(from, to); setNotice(`Sincronización terminada: ${result.received} movimientos recibidos, ${result.inserted} nuevos.`); await load(); }
     catch (error) { setNotice((error as Error).message); }
     finally { setBusy(false); }
   }
 
-  async function updateRules(): Promise<void> {
-    try { setBusy(true); const updated = await saveConfig({ walletRate: config.walletRate, capRates: config.capRates, contractedRates: config.contractedRates }); setConfig(updated); setNotice('Reglas actualizadas.'); await load(); }
+  async function syncCurrentYear(): Promise<void> {
+    const year = new Date().getFullYear();
+    const yearFrom = `${year}-01-01`;
+    const yearTo = `${year}-12-31`;
+    try {
+      setBusy(true);
+      const result = await syncTransfers(yearFrom, yearTo);
+      setFrom(yearFrom);
+      setTo(yearTo);
+      setNotice(`Histórico ${year} sincronizado: ${result.received} movimientos recibidos, ${result.inserted} nuevos.`);
+      setAudit(await getAudit(new URLSearchParams({ from: yearFrom, to: yearTo })));
+    } catch (error) { setNotice((error as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  async function updateRules(nextConfig: Config = config): Promise<void> {
+    try { setBusy(true); const updated = await saveConfig({ walletRate: nextConfig.walletRate, capRates: nextConfig.capRates, contractedRates: nextConfig.contractedRates }); setConfig(updated); setNotice('Reglas actualizadas.'); await load(); }
     catch (error) { setNotice((error as Error).message); }
     finally { setBusy(false); }
+  }
+
+  function selectAccount(account: string): void {
+    setQuery(account);
+    setView('transactions');
+    const nextParams = new URLSearchParams(params);
+    nextParams.set('q', account);
+    void getAudit(nextParams).then(setAudit).catch((error: Error) => setNotice(error.message));
   }
 
   const rows = dailyRows(audit.transfers);
@@ -145,14 +170,14 @@ export default function App() {
       <div className="header-actions"><span className="user-pill">{auth.email}</span><button className="link" onClick={() => void signOut()}>Salir</button><div className={`status ${apiReady ? 'ready' : ''}`}><i /> {apiReady ? 'API lista' : 'Modo local'}</div></div>
     </header>
     <main>
-      <section className="hero"><div><p className="eyebrow">CONTROL FINANCIERO</p><h1>Comisiones claras,<br /><em>desvíos visibles.</em></h1><p>Un resumen simple de lo entrante, lo saliente y lo cobrado de más.</p></div><div className="actions"><button className="primary" disabled={busy} onClick={() => void sync()}>Sincronizar API</button><label className="button">Importar CSV / JSON<input hidden type="file" accept=".csv,.json" onChange={upload} /></label></div></section>
+      <section className="hero"><div><p className="eyebrow">CONTROL FINANCIERO</p><h1>Comisiones claras,<br /><em>desvíos visibles.</em></h1><p>Un resumen simple de lo entrante, lo saliente y lo cobrado de más.</p></div><div className="actions"><button className="primary" disabled={busy} onClick={() => void sync()}>Sincronizar API</button><button className="button" disabled={busy} onClick={() => void syncCurrentYear()}>Histórico {new Date().getFullYear()}</button><label className="button">Importar CSV / JSON<input hidden type="file" accept=".csv,.json" onChange={upload} /></label></div></section>
       <Filters from={from} to={to} query={query} onlyDeviation={onlyDeviation} setFrom={setFrom} setTo={setTo} setQuery={setQuery} setOnlyDeviation={setOnlyDeviation} apply={() => void load()} setPeriod={() => { setFrom('2026-05-15'); setTo('2026-05-21'); }} />
       {notice && <div className="notice">{notice}<button onClick={() => setNotice('')}>×</button></div>}
       <Metrics summary={audit.summary} />
-      {view === 'summary' && <SummaryView summary={audit.summary} onExport={() => exportCsv(audit.transfers)} onConfig={() => setView('config')} config={config} />}
+      {view === 'summary' && <SummaryView summary={audit.summary} onExport={() => exportCsv(audit.transfers)} onConfig={() => setView('config')} onAccountSelect={selectAccount} config={config} />}
       {view === 'daily' && <DailyView rows={rows} />}
       {view === 'transactions' && <TransactionsView transfers={audit.transfers} onExport={() => exportCsv(audit.transfers)} />}
-      {view === 'config' && <ConfigView config={config} setConfig={setConfig} save={() => void updateRules()} busy={busy} />}
+      {view === 'config' && <ConfigView config={config} setConfig={setConfig} save={(nextConfig) => void updateRules(nextConfig)} busy={busy} />}
     </main>
   </>;
 }
@@ -173,24 +198,65 @@ function Metrics({ summary }: { summary: Summary }) {
   return <section className="metrics"><Metric label="Entrante" value={format(summary.inbound)} detail="Transferido en el período" /><Metric label="Saliente" value={format(summary.outbound)} detail="Retiros en el período" /><Metric label="Neto" value={format(summary.net)} detail="Entrante − saliente" /><Metric label="Clientes / cuentas" value={summary.clientCount.toLocaleString('es-AR')} detail={`${summary.accountCount.toLocaleString('es-AR')} cuentas activas`} /><Metric label="Fee global cobrado" value={format(summary.charged)} detail={`${summary.count.toLocaleString('es-AR')} registros`} /><Metric label="Fee esperado" value={format(summary.expected)} detail={`sobre ${format(summary.inbound + summary.outbound)}`} /><Metric label="Desvío" value={format(summary.deviation)} detail={summary.deviation < 0 ? 'Cobro por encima del tope' : 'Cobro por debajo del tope'} bad={summary.deviation < 0} /><Metric label="Volumen total" value={format(summary.inbound + summary.outbound)} detail="Entrante + saliente" /></section>;
 }
 
-function SummaryView({ summary, onExport, onConfig, config }: { summary: Summary; onExport: () => void; onConfig: () => void; config: Config }) {
-  return <><section className="panel"><div className="panel-head"><div><p className="eyebrow">RESUMEN POR CUENTA</p><h2>Qué pasó en el período</h2></div><button className="link" onClick={onExport}>Exportar CSV</button></div><div className="scroll"><table><thead><tr><th>Cuenta</th><th>Registros</th><th>Entrante</th><th>Saliente</th><th>Neto</th><th>Fee global</th><th>Desvío</th></tr></thead><tbody>{summary.accounts.length === 0 ? <tr><td colSpan={7} className="empty">No hay datos para este período.</td></tr> : summary.accounts.map((account) => <AccountRow key={account.account} account={account} />)}</tbody></table></div></section><section className="grid"><article className="panel rules"><p className="eyebrow">REGLA ACTIVA</p><h2>Cómo se audita</h2><Rule label="Pay In" value={config.capRates.IN} /><Rule label="Pay Out" value={config.capRates.OUT} /><p>Desvío = fee esperado − fee global cobrado. Un valor negativo implica cobro por encima del tope.</p><button className="link" onClick={onConfig}>Configurar reglas →</button></article></section></>;
+function SummaryView({ summary, onExport, onConfig, onAccountSelect, config }: { summary: Summary; onExport: () => void; onConfig: () => void; onAccountSelect: (account: string) => void; config: Config }) {
+  return <><section className="panel"><div className="panel-head"><div><p className="eyebrow">RESUMEN POR CUENTA</p><h2>Qué pasó en el período</h2></div><button className="link" onClick={onExport}>Exportar CSV</button></div><div className="scroll"><table><thead><tr><th>Cuenta</th><th>Registros</th><th>Entrante</th><th>Saliente</th><th>Neto</th><th>Fee global</th><th>Desvío</th></tr></thead><tbody>{summary.accounts.length === 0 ? <tr><td colSpan={7} className="empty">No hay datos para este período.</td></tr> : summary.accounts.map((account) => <AccountRow key={account.account} account={account} onSelect={onAccountSelect} />)}</tbody></table></div></section><section className="grid"><article className="panel rules"><p className="eyebrow">REGLA ACTIVA</p><h2>Cómo se audita</h2><Rule label="Pay In" value={config.capRates.IN} /><Rule label="Pay Out" value={config.capRates.OUT} /><p>Desvío = fee esperado − fee global cobrado. Un valor negativo implica cobro por encima del tope.</p><button className="link" onClick={onConfig}>Configurar reglas →</button></article></section></>;
 }
 
-function AccountRow({ account }: { account: AccountSummary }) {
-  return <tr><td>{account.account}</td><td>{account.count.toLocaleString('es-AR')}</td><td>{format(account.inbound)}</td><td>{format(account.outbound)}</td><td className={account.inbound - account.outbound < 0 ? 'negative' : 'positive'}>{format(account.inbound - account.outbound)}</td><td>{format(account.charged)}</td><td className={account.deviation < 0 ? 'negative' : 'positive'}>{format(account.deviation)}</td></tr>;
+function AccountRow({ account, onSelect }: { account: AccountSummary; onSelect: (account: string) => void }) {
+  return <tr className="account-row" onClick={() => onSelect(account.account)} title={`Ver registros de ${account.account}`} tabIndex={0} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(account.account); } }}><td>{account.account}</td><td>{account.count.toLocaleString('es-AR')}</td><td>{format(account.inbound)}</td><td>{format(account.outbound)}</td><td className={account.inbound - account.outbound < 0 ? 'negative' : 'positive'}>{format(account.inbound - account.outbound)}</td><td>{format(account.charged)}</td><td className={account.deviation < 0 ? 'negative' : 'positive'}>{format(account.deviation)}</td></tr>;
 }
 
-function DailyView({ rows }: { rows: Array<{ date: string; invoices: number; inbound: number; outbound: number; net: number; charged: number; expected: number; deviation: number }> }) {
-  return <section className="panel"><div className="panel-head"><div><p className="eyebrow">EVOLUCIÓN DIARIA</p><h2>Totales por día</h2></div><small>{rows.length.toLocaleString('es-AR')} días con datos</small></div><div className="scroll"><table><thead><tr><th>Día</th><th>Registros</th><th>Entrante</th><th>Saliente</th><th>Neto</th><th>Fee global</th><th>Fee esperado</th><th>Desvío</th></tr></thead><tbody>{rows.length === 0 ? <tr><td colSpan={8} className="empty">No hay datos para este período.</td></tr> : rows.map((row) => <tr key={row.date}><td>{row.date}</td><td>{row.invoices.toLocaleString('es-AR')}</td><td>{format(row.inbound)}</td><td>{format(row.outbound)}</td><td className={row.net < 0 ? 'negative' : 'positive'}>{format(row.net)}</td><td>{format(row.charged)}</td><td>{format(row.expected)}</td><td className={row.deviation < 0 ? 'negative' : 'positive'}>{format(row.deviation)}</td></tr>)}</tbody></table></div></section>;
+function DailyView({ rows }: { rows: Array<{ date: string; account: string; invoices: number; inbound: number; outbound: number; net: number; charged: number; expected: number; deviation: number }> }) {
+  return <section className="panel"><div className="panel-head"><div><p className="eyebrow">EVOLUCIÓN DIARIA</p><h2>Totales por día y cuenta</h2></div><small>{rows.length.toLocaleString('es-AR')} filas</small></div><div className="scroll"><table><thead><tr><th>Día</th><th>Cuenta</th><th>Registros</th><th>Entrante</th><th>Saliente</th><th>Neto</th><th>Fee global</th><th>Fee esperado</th><th>Desvío</th></tr></thead><tbody>{rows.length === 0 ? <tr><td colSpan={9} className="empty">No hay datos para este período.</td></tr> : rows.map((row) => <tr key={`${row.date}-${row.account}`}><td>{row.date}</td><td>{row.account}</td><td>{row.invoices.toLocaleString('es-AR')}</td><td>{format(row.inbound)}</td><td>{format(row.outbound)}</td><td className={row.net < 0 ? 'negative' : 'positive'}>{format(row.net)}</td><td>{format(row.charged)}</td><td>{format(row.expected)}</td><td className={row.deviation < 0 ? 'negative' : 'positive'}>{format(row.deviation)}</td></tr>)}</tbody></table></div></section>;
 }
 
 function TransactionsView({ transfers, onExport }: { transfers: Transfer[]; onExport: () => void }) {
   return <section className="panel"><div className="panel-head"><div><p className="eyebrow">DETALLE</p><h2>Registros auditados</h2></div><div className="actions"><small>{transfers.length.toLocaleString('es-AR')} registros</small><button className="link" onClick={onExport}>Exportar CSV</button></div></div><div className="scroll"><table><thead><tr><th>Fecha</th><th>Cuenta</th><th>Entrante</th><th>Saliente</th><th>Total</th><th>Plataforma</th><th>COELSA</th><th>Global</th><th>Esperado</th><th>Desvío</th><th>Referencia</th></tr></thead><tbody>{transfers.length === 0 ? <tr><td colSpan={11} className="empty">No hay movimientos para estos filtros.</td></tr> : transfers.map((transfer) => { const values = flow(transfer); return <tr key={transfer.id}><td>{new Date(transfer.occurredAt).toLocaleString('es-AR', { dateStyle: 'short', timeStyle: 'short' })}</td><td>{transfer.account}</td><td>{format(values.inbound)}</td><td>{format(values.outbound)}</td><td>{format(transfer.amount)}</td><td>{format(transfer.platformFee)}</td><td>{format(transfer.networkFee)}</td><td>{format(transfer.globalFee)}</td><td>{format(transfer.expectedGlobalFee)}</td><td className={transfer.deviation < -.01 ? 'negative' : transfer.deviation > .01 ? 'positive' : ''}>{format(transfer.deviation)}</td><td>{transfer.reference}</td></tr>; })}</tbody></table></div></section>;
 }
 
-function ConfigView({ config, setConfig, save, busy }: { config: Config; setConfig: (value: Config) => void; save: () => void; busy: boolean }) {
-  return <section className="panel config-view"><div className="panel-head"><div><p className="eyebrow">CONFIGURACIÓN</p><h2>Reglas de auditoría</h2></div></div><p>El token de HG permanece en el servidor. Acá solo se editan las reglas de cálculo.</p><div className="rate-summary"><strong>Pay In total: {pct.format(config.capRates.IN)}</strong><span>Billetera {pct.format(config.walletRate)} + Plataforma {pct.format(config.contractedRates.TRANSACTION)}</span><span>Pay Out {pct.format(config.capRates.OUT)} · C2C {pct.format(config.contractedRates.C2C_INTERCOMPANY)}</span></div><div className="settings"><label>Fee billetera · Pay In<input value={config.walletRate} onChange={(event) => setConfig({ ...config, walletRate: Number(event.target.value.replace(',', '.')) })} /></label>{(['IN', 'OUT'] as const).map((key) => <label key={key}>Tope global · {key}<input value={config.capRates[key]} onChange={(event) => setConfig({ ...config, capRates: { ...config.capRates, [key]: Number(event.target.value.replace(',', '.')) } })} /></label>)}{(['TRANSACTION', 'OUTBOUND', 'C2C_INTERCOMPANY'] as const).map((key) => <label key={key}>Pactado · {key}<input value={config.contractedRates[key]} onChange={(event) => setConfig({ ...config, contractedRates: { ...config.contractedRates, [key]: Number(event.target.value.replace(',', '.')) } })} /></label>)}</div><div className="actions right"><button className="primary" disabled={busy} onClick={save}>Guardar reglas</button></div></section>;
+function ConfigView({ config, setConfig, save, busy }: { config: Config; setConfig: (value: Config) => void; save: (value: Config) => void; busy: boolean }) {
+  const [draft, setDraft] = useState(() => ({
+    walletRate: String(config.walletRate),
+    capRates: { IN: String(config.capRates.IN), OUT: String(config.capRates.OUT) },
+    contractedRates: { TRANSACTION: String(config.contractedRates.TRANSACTION), OUTBOUND: String(config.contractedRates.OUTBOUND), C2C_INTERCOMPANY: String(config.contractedRates.C2C_INTERCOMPANY) },
+  }));
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    setDraft({
+      walletRate: String(config.walletRate),
+      capRates: { IN: String(config.capRates.IN), OUT: String(config.capRates.OUT) },
+      contractedRates: { TRANSACTION: String(config.contractedRates.TRANSACTION), OUTBOUND: String(config.contractedRates.OUTBOUND), C2C_INTERCOMPANY: String(config.contractedRates.C2C_INTERCOMPANY) },
+    });
+  }, [config]);
+
+  function parseRate(value: string, label: string): number {
+    const parsed = Number(value.trim().replace(',', '.'));
+    if (!Number.isFinite(parsed) || parsed < 0) throw new Error(`${label} debe ser un número válido mayor o igual a cero.`);
+    return parsed;
+  }
+
+  function submit(): void {
+    try {
+      const nextConfig: Config = {
+        ...config,
+        walletRate: parseRate(draft.walletRate, 'El fee de billetera'),
+        capRates: { IN: parseRate(draft.capRates.IN, 'El tope IN'), OUT: parseRate(draft.capRates.OUT, 'El tope OUT') },
+        contractedRates: {
+          TRANSACTION: parseRate(draft.contractedRates.TRANSACTION, 'La tasa TRANSACTION'),
+          OUTBOUND: parseRate(draft.contractedRates.OUTBOUND, 'La tasa OUTBOUND'),
+          C2C_INTERCOMPANY: parseRate(draft.contractedRates.C2C_INTERCOMPANY, 'La tasa C2C_INTERCOMPANY'),
+        },
+      };
+      setError('');
+      setConfig(nextConfig);
+      save(nextConfig);
+    } catch (validationError) {
+      setError((validationError as Error).message);
+    }
+  }
+
+  return <section className="panel config-view"><div className="panel-head"><div><p className="eyebrow">CONFIGURACIÓN</p><h2>Reglas de auditoría</h2></div></div><p>El token de HG permanece en el servidor. Acá solo se editan las reglas de cálculo.</p><div className="rate-summary"><strong>Pay In total: {pct.format(config.capRates.IN)}</strong><span>Billetera {pct.format(config.walletRate)} + Plataforma {pct.format(config.contractedRates.TRANSACTION)}</span><span>Pay Out {pct.format(config.capRates.OUT)} · C2C {pct.format(config.contractedRates.C2C_INTERCOMPANY)}</span></div><div className="settings"><label>Fee billetera · Pay In<input type="text" inputMode="decimal" value={draft.walletRate} onChange={(event) => setDraft({ ...draft, walletRate: event.target.value })} /></label>{(['IN', 'OUT'] as const).map((key) => <label key={key}>Tope global · {key}<input type="text" inputMode="decimal" value={draft.capRates[key]} onChange={(event) => setDraft({ ...draft, capRates: { ...draft.capRates, [key]: event.target.value } })} /></label>)}{(['TRANSACTION', 'OUTBOUND', 'C2C_INTERCOMPANY'] as const).map((key) => <label key={key}>Pactado · {key}<input type="text" inputMode="decimal" value={draft.contractedRates[key]} onChange={(event) => setDraft({ ...draft, contractedRates: { ...draft.contractedRates, [key]: event.target.value } })} /></label>)}</div>{error && <div className="notice">{error}</div>}<div className="actions right"><button className="primary" disabled={busy} onClick={submit}>Guardar reglas</button></div></section>;
 }
 
 function Metric({ label, value, detail, bad = false }: { label: string; value: string; detail: string; bad?: boolean }) { return <article className={`metric ${bad ? 'bad' : ''}`}><p>{label}</p><strong>{value}</strong><small>{detail}</small></article>; }

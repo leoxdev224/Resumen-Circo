@@ -55,9 +55,19 @@ El comando muestra una única contraseña aleatoria y su `ADMIN_PASSWORD_HASH`. 
 
 La configuración de `render.yaml` prepara un único Web Service gratuito: compila el cliente React, inicia Express, sirve la interfaz y expone la API desde el mismo dominio. El endpoint público `/healthz` se usa para el health check y no requiere login.
 
-Para esta demo, el historial se guarda en el almacenamiento local del servicio. En el plan gratuito de Render ese filesystem es efímero: los datos pueden perderse al reiniciar, dormir o desplegar nuevamente. Antes de usarlo en producción hay que migrar el store a Postgres, una base externa o un disco persistente.
+Para persistencia real, agregá un Postgres administrado y configurá `DATABASE_URL` junto con los secretos. El servidor usa PostgreSQL como fuente principal y conserva el JSON como respaldo local. Si no existe `DATABASE_URL`, funciona con el JSON como fallback para desarrollo.
 
-Desde Render, creá un Blueprint conectado a este repositorio y cargá como secretos `HG_TOKEN` y `ADMIN_PASSWORD_HASH`. `ADMIN_EMAIL` ya queda definido como `adminhg@circo`. No agregues la contraseña en el repositorio.
+Desde Render, creá un Blueprint conectado a este repositorio y cargá como secretos `HG_TOKEN`, `DATABASE_URL` y `ADMIN_PASSWORD_HASH`. `ADMIN_EMAIL` ya queda definido como `adminhg@circo`. No agregues la contraseña ni la URL de la base en el repositorio.
+
+### Webhooks de HG Cash
+
+Para recibir movimientos nuevos, registrá la URL pública `https://recash.cloud/webhooks/hg` en HG Cash y guardá el secreto que genera HG como variable de entorno del deploy:
+
+```text
+HG_WEBHOOK_SECRET=secreto-entregado-por-hg
+```
+
+El servidor valida el header `X-HG-Webhook-Signature` usando HMAC-SHA256 sobre el cuerpo original de la solicitud. No expongas este valor en el navegador, en la URL ni en el repositorio. El endpoint acepta transacciones de ledger y actualiza por ID las entregas repetidas; los eventos de `transaction request` se confirman pero no se incorporan como movimientos de auditoría.
 
 ## Deploy de demo en Vercel
 
@@ -67,6 +77,7 @@ En Vercel importá el repositorio y configurá estas variables de entorno en Pro
 
 ```text
 HG_TOKEN
+HG_WEBHOOK_SECRET
 ADMIN_EMAIL=adminhg@circo
 ADMIN_PASSWORD_HASH
 NODE_ENV=production
@@ -98,6 +109,16 @@ npm run dev
 ```
 
 También se puede definir `HG_TOKEN` como variable de entorno de PowerShell. El archivo `.env` está excluido de Git.
+
+### PostgreSQL local
+
+La aplicación usa el archivo JSON como respaldo si no existe `DATABASE_URL`. Para probar la persistencia local, creá una base `circo_audit` en PostgreSQL y agregá al `.env`:
+
+```text
+DATABASE_URL=postgresql://postgres:tu_contrasena@localhost:5432/circo_audit
+```
+
+Al primer acceso, el servidor crea las tablas y migra automáticamente el contenido existente de `server/data/audit-store.json`. La tabla `transfers` conserva también la respuesta original de HG en `raw` para evitar perder campos durante la normalización.
 
 El botón **Sincronizar API** usa la API tRPC observada de HG Cash en `https://api.hg.cash/trpc/`, con `Authorization: Bearer ...`. Consulta `invoices.listMyInvoices` de forma paginada y luego `invoices.getInvoiceDetail` únicamente para las facturas cuyo `periodStart` cae dentro del rango elegido. El adaptador incluye reintentos para respuestas 429/500/502/503/504 y timeout de 60 segundos.
 

@@ -1,0 +1,266 @@
+import { Pool, type QueryResultRow } from 'pg';
+
+export interface DatabaseConfig {
+  walletRate: number;
+  capRates: { IN: number; OUT: number };
+  contractedRates: { TRANSACTION: number; OUTBOUND: number; C2C_INTERCOMPANY: number };
+  accountRates: Record<string, Partial<Record<'TRANSACTION' | 'OUTBOUND' | 'C2C_INTERCOMPANY', number>>>;
+}
+
+export interface DatabaseTransfer {
+  id: string;
+  occurredAt: string;
+  account: string;
+  counterparty: string;
+  client?: string;
+  direction: 'IN' | 'OUT';
+  type: 'TRANSACTION' | 'OUTBOUND' | 'C2C_INTERCOMPANY';
+  amount: number;
+  platformFee: number;
+  networkFee: number;
+  globalFee: number;
+  reference: string;
+  status: string;
+  source: string;
+  invoiceId?: string;
+  periodStart?: string;
+  periodEnd?: string;
+  transferredAmount?: number;
+  withdrawalAmount?: number;
+  volume?: number;
+  effectiveFeeRate?: number;
+  raw?: Record<string, unknown>;
+}
+
+export interface DatabaseSyncCheckpoint {
+  from: string;
+  to: string;
+  cursor: string;
+  page: number;
+  updatedAt: string;
+}
+
+export interface DatabaseMutation {
+  transfers?: DatabaseTransfer[];
+  config?: DatabaseConfig;
+  // Undefined preserves the checkpoint; null explicitly clears it.
+  syncCheckpoint?: DatabaseSyncCheckpoint | null;
+}
+
+let pool: Pool | null = null;
+let schemaPromise: Promise<void> | undefined;
+
+export function isDatabaseConfigured(): boolean {
+  return Boolean(process.env.DATABASE_URL?.trim());
+}
+
+function getPool(): Pool {
+  if (!isDatabaseConfigured()) throw new Error('La base de datos no está configurada.');
+  if (!pool) {
+    pool = new Pool({ connectionString: process.env.DATABASE_URL!.trim(), max: 5, connectionTimeoutMillis: 10_000 });
+  }
+  return pool;
+}
+
+function asNumber(value: unknown): number {
+  const parsed = Number(value ?? 0);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+async function ensureSchema(): Promise<void> {
+  const database = getPool();
+  if (!schemaPromise) {
+    schemaPromise = database.query(`
+      CREATE TABLE IF NOT EXISTS audit_config (
+        id TEXT PRIMARY KEY,
+        wallet_rate NUMERIC NOT NULL,
+        cap_in NUMERIC NOT NULL,
+        cap_out NUMERIC NOT NULL,
+        contracted_transaction NUMERIC NOT NULL,
+        contracted_outbound NUMERIC NOT NULL,
+        contracted_c2c NUMERIC NOT NULL,
+        account_rates JSONB NOT NULL DEFAULT '{}'::jsonb,
+        sync_state JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE audit_config ADD COLUMN IF NOT EXISTS sync_state JSONB NOT NULL DEFAULT '{}'::jsonb;
+      CREATE TABLE IF NOT EXISTS transfers (
+        id TEXT PRIMARY KEY,
+        occurred_at TIMESTAMPTZ NOT NULL,
+        account TEXT NOT NULL,
+        counterparty TEXT NOT NULL DEFAULT '',
+        client TEXT,
+        direction TEXT NOT NULL CHECK (direction IN ('IN', 'OUT')),
+        type TEXT NOT NULL CHECK (type IN ('TRANSACTION', 'OUTBOUND', 'C2C_INTERCOMPANY')),
+        amount NUMERIC NOT NULL,
+        platform_fee NUMERIC NOT NULL,
+        network_fee NUMERIC NOT NULL,
+        global_fee NUMERIC NOT NULL,
+        reference TEXT NOT NULL,
+        status TEXT NOT NULL,
+        source TEXT NOT NULL,
+        invoice_id TEXT,
+        period_start TEXT,
+        period_end TEXT,
+        transferred_amount NUMERIC,
+        withdrawal_amount NUMERIC,
+        volume NUMERIC,
+        effective_fee_rate NUMERIC,
+        raw JSONB,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS transfers_occurred_at_idx ON transfers (occurred_at DESC);
+      CREATE INDEX IF NOT EXISTS transfers_account_idx ON transfers (account);
+      CREATE INDEX IF NOT EXISTS transfers_reference_idx ON transfers (reference);
+    `).then(() => undefined);
+  }
+  await schemaPromise;
+}
+
+function rowToTransfer(row: QueryResultRow): DatabaseTransfer {
+  return {
+    id: String(row.id),
+    occurredAt: new Date(row.occurred_at).toISOString(),
+    account: String(row.account),
+    counterparty: String(row.counterparty ?? ''),
+    client: row.client ?? undefined,
+    direction: row.direction,
+    type: row.type,
+    amount: asNumber(row.amount),
+    platformFee: asNumber(row.platform_fee),
+    networkFee: asNumber(row.network_fee),
+    globalFee: asNumber(row.global_fee),
+    reference: String(row.reference),
+    status: String(row.status),
+    source: String(row.source),
+    invoiceId: row.invoice_id ?? undefined,
+    periodStart: row.period_start ?? undefined,
+    periodEnd: row.period_end ?? undefined,
+    transferredAmount: row.transferred_amount === null ? undefined : asNumber(row.transferred_amount),
+    withdrawalAmount: row.withdrawal_amount === null ? undefined : asNumber(row.withdrawal_amount),
+    volume: row.volume === null ? undefined : asNumber(row.volume),
+    effectiveFeeRate: row.effective_fee_rate === null ? undefined : asNumber(row.effective_fee_rate),
+    raw: row.raw ?? undefined,
+  };
+}
+
+export async function readDatabaseStore(defaultConfig: DatabaseConfig): Promise<{ config: DatabaseConfig; transfers: DatabaseTransfer[]; syncCheckpoint?: DatabaseSyncCheckpoint }> {
+  const database = getPool();
+  await ensureSchema();
+  const [configResult, transferResult] = await Promise.all([
+    database.query('SELECT * FROM audit_config WHERE id = $1', ['default']),
+    database.query('SELECT * FROM transfers ORDER BY occurred_at DESC'),
+  ]);
+  const row = configResult.rows[0];
+  const config = row ? {
+    walletRate: asNumber(row.wallet_rate),
+    capRates: { IN: asNumber(row.cap_in), OUT: asNumber(row.cap_out) },
+    contractedRates: { TRANSACTION: asNumber(row.contracted_transaction), OUTBOUND: asNumber(row.contracted_outbound), C2C_INTERCOMPANY: asNumber(row.contracted_c2c) },
+    accountRates: row.account_rates ?? {},
+  } : defaultConfig;
+  const checkpoint = row?.sync_state;
+  const syncCheckpoint = checkpoint && typeof checkpoint === 'object' && typeof checkpoint.cursor === 'string' && typeof checkpoint.from === 'string' && typeof checkpoint.to === 'string' && typeof checkpoint.page === 'number' && typeof checkpoint.updatedAt === 'string' ? checkpoint as DatabaseSyncCheckpoint : undefined;
+  return { config, transfers: transferResult.rows.map(rowToTransfer), syncCheckpoint };
+}
+
+export async function writeDatabaseMutation(mutation: DatabaseMutation, defaultConfig: DatabaseConfig): Promise<{ inserted: number }> {
+  const database = getPool();
+  await ensureSchema();
+  const client = await database.connect();
+  const transfers = [...new Map((mutation.transfers ?? []).map(transfer => [transfer.id, transfer])).values()];
+  let inserted = 0;
+  try {
+    await client.query('BEGIN');
+    // This row is also the writer lock, including when there is no configuration change.
+    // Initializing it must never overwrite a previously saved configuration.
+    await client.query(`
+      INSERT INTO audit_config (id, wallet_rate, cap_in, cap_out, contracted_transaction, contracted_outbound, contracted_c2c, account_rates)
+      VALUES ('default', $1, $2, $3, $4, $5, $6, $7)
+      ON CONFLICT (id) DO NOTHING
+    `, [defaultConfig.walletRate, defaultConfig.capRates.IN, defaultConfig.capRates.OUT, defaultConfig.contractedRates.TRANSACTION, defaultConfig.contractedRates.OUTBOUND, defaultConfig.contractedRates.C2C_INTERCOMPANY, defaultConfig.accountRates]);
+    await client.query("SELECT id FROM audit_config WHERE id = 'default' FOR UPDATE");
+
+    for (let offset = 0; offset < transfers.length; offset += 500) {
+      const batch = transfers.slice(offset, offset + 500).map(transfer => ({
+        id: transfer.id,
+        occurred_at: transfer.occurredAt,
+        account: transfer.account,
+        counterparty: transfer.counterparty,
+        client: transfer.client ?? null,
+        direction: transfer.direction,
+        type: transfer.type,
+        amount: transfer.amount,
+        platform_fee: transfer.platformFee,
+        network_fee: transfer.networkFee,
+        global_fee: transfer.globalFee,
+        reference: transfer.reference,
+        status: transfer.status,
+        source: transfer.source,
+        invoice_id: transfer.invoiceId ?? null,
+        period_start: transfer.periodStart ?? null,
+        period_end: transfer.periodEnd ?? null,
+        transferred_amount: transfer.transferredAmount ?? null,
+        withdrawal_amount: transfer.withdrawalAmount ?? null,
+        volume: transfer.volume ?? null,
+        effective_fee_rate: transfer.effectiveFeeRate ?? null,
+        raw: transfer.raw ?? null,
+      }));
+      // The count and upsert share one statement snapshot. The writer lock keeps
+      // another application write from inserting these IDs between the two.
+      const result = await client.query<{ inserted: string }>(`
+        WITH incoming AS (
+          SELECT * FROM jsonb_to_recordset($1::jsonb) AS input(
+            id TEXT, occurred_at TIMESTAMPTZ, account TEXT, counterparty TEXT, client TEXT,
+            direction TEXT, type TEXT, amount NUMERIC, platform_fee NUMERIC, network_fee NUMERIC,
+            global_fee NUMERIC, reference TEXT, status TEXT, source TEXT, invoice_id TEXT,
+            period_start TEXT, period_end TEXT, transferred_amount NUMERIC, withdrawal_amount NUMERIC,
+            volume NUMERIC, effective_fee_rate NUMERIC, raw JSONB
+          )
+        ), existing AS (
+          SELECT COUNT(*) AS count FROM transfers JOIN incoming USING (id)
+        ), upserted AS (
+          INSERT INTO transfers (id, occurred_at, account, counterparty, client, direction, type, amount, platform_fee, network_fee, global_fee, reference, status, source, invoice_id, period_start, period_end, transferred_amount, withdrawal_amount, volume, effective_fee_rate, raw)
+          SELECT id, occurred_at, account, counterparty, client, direction, type, amount, platform_fee, network_fee, global_fee, reference, status, source, invoice_id, period_start, period_end, transferred_amount, withdrawal_amount, volume, effective_fee_rate, raw FROM incoming
+          ON CONFLICT (id) DO UPDATE SET occurred_at = EXCLUDED.occurred_at, account = EXCLUDED.account, counterparty = EXCLUDED.counterparty,
+            client = EXCLUDED.client, direction = EXCLUDED.direction, type = EXCLUDED.type, amount = EXCLUDED.amount,
+            platform_fee = EXCLUDED.platform_fee, network_fee = EXCLUDED.network_fee, global_fee = EXCLUDED.global_fee,
+            reference = EXCLUDED.reference, status = EXCLUDED.status, source = EXCLUDED.source, invoice_id = EXCLUDED.invoice_id,
+            period_start = EXCLUDED.period_start, period_end = EXCLUDED.period_end, transferred_amount = EXCLUDED.transferred_amount,
+            withdrawal_amount = EXCLUDED.withdrawal_amount, volume = EXCLUDED.volume, effective_fee_rate = EXCLUDED.effective_fee_rate,
+            raw = EXCLUDED.raw, updated_at = NOW()
+          RETURNING id
+        )
+        SELECT COUNT(*) - (SELECT count FROM existing) AS inserted FROM upserted
+      `, [JSON.stringify(batch)]);
+      inserted += Number(result.rows[0].inserted);
+    }
+
+    if (mutation.config !== undefined) {
+      const config = mutation.config;
+      await client.query(`
+        UPDATE audit_config SET wallet_rate = $1, cap_in = $2, cap_out = $3,
+          contracted_transaction = $4, contracted_outbound = $5, contracted_c2c = $6,
+          account_rates = $7, updated_at = NOW()
+        WHERE id = 'default'
+      `, [config.walletRate, config.capRates.IN, config.capRates.OUT, config.contractedRates.TRANSACTION, config.contractedRates.OUTBOUND, config.contractedRates.C2C_INTERCOMPANY, config.accountRates]);
+    }
+    if (mutation.syncCheckpoint !== undefined) {
+      await client.query("UPDATE audit_config SET sync_state = $1::jsonb, updated_at = NOW() WHERE id = 'default'", [JSON.stringify(mutation.syncCheckpoint ?? {})]);
+    }
+    await client.query('COMMIT');
+    return { inserted };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function writeDatabaseStore(store: { config: DatabaseConfig; transfers: DatabaseTransfer[]; syncCheckpoint?: DatabaseSyncCheckpoint }): Promise<void> {
+  await writeDatabaseMutation({
+    config: store.config,
+    transfers: store.transfers,
+    syncCheckpoint: store.syncCheckpoint ?? null,
+  }, store.config);
+}

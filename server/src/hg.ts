@@ -2,7 +2,7 @@ type JsonRecord = Record<string, unknown>;
 
 export interface HgSyncRecord {
   id: string;
-  invoiceId: string;
+  invoiceId?: string;
   occurredAt: string;
   account: string;
   counterparty: string;
@@ -22,6 +22,7 @@ export interface HgSyncRecord {
   withdrawalAmount: number;
   volume: number;
   effectiveFeeRate: number;
+  raw?: JsonRecord;
 }
 
 interface UserMapEntry {
@@ -33,12 +34,21 @@ interface UserMapEntry {
 interface HgSyncOptions {
   from?: string;
   to?: string;
+  cursor?: string;
+  startPage?: number;
   token?: string;
   baseUrl?: string;
   userMap?: UserMapEntry[];
 }
 
+export interface HgSyncPageProgress {
+  page: number;
+  nextCursor?: string;
+  complete: boolean;
+}
+
 const DEFAULT_BASE_URL = 'https://api.hg.cash/trpc/';
+// HG currently rejects larger page sizes; use its compatible maximum.
 const PAGE_LIMIT = 100;
 const REQUEST_TIMEOUT_MS = 60_000;
 const RETRIES = 4;
@@ -51,6 +61,16 @@ function isRecord(value: unknown): value is JsonRecord {
 
 function text(value: unknown): string {
   return value === undefined || value === null ? '' : String(value).trim();
+}
+
+function direction(value: unknown): 'IN' | 'OUT' {
+  return ['OUT', 'OUTBOUND', 'DEBIT', 'SALIDA', 'SALIENTE', 'OUTGOING'].includes(String(value ?? '').toUpperCase()) ? 'OUT' : 'IN';
+}
+
+function feeType(value: unknown, flow: 'IN' | 'OUT'): 'TRANSACTION' | 'OUTBOUND' | 'C2C_INTERCOMPANY' {
+  const candidate = String(value ?? '').toUpperCase();
+  if (candidate === 'C2C' || candidate === 'C2C_INTERCOMPANY') return 'C2C_INTERCOMPANY';
+  return candidate === 'OUTBOUND' || flow === 'OUT' ? 'OUTBOUND' : 'TRANSACTION';
 }
 
 function number(value: unknown): number {
@@ -178,6 +198,44 @@ function mapInvoice(summary: JsonRecord, detail: JsonRecord, userMap: UserMapEnt
     withdrawalAmount,
     volume,
     effectiveFeeRate: volume > 0 ? globalFee / volume : 0,
+    raw: { summary, detail },
+  };
+}
+
+function mapTransaction(item: JsonRecord, userMap: UserMapEntry[]): HgSyncRecord {
+  const account = asRecord(item.account);
+  const accountName = text(account.name) || 'Sin cuenta';
+  const flow = direction(item.direction);
+  const amount = Math.abs(number(item.amount));
+  const walletFee = Math.abs(number(item.platformFeeAmount));
+  const platformFee = Math.abs(number(item.feeAmountAtCreation));
+  const globalFee = walletFee + platformFee;
+  const client = findClient(accountName, userMap);
+  const transactionId = text(item.id) || text(item.externalID);
+  const occurredAt = text(item.externalDate) || text(item.createdAt) || new Date().toISOString();
+  const type = feeType(text(asRecord(item.transactionType).name) || text(item.feeType), flow);
+
+  return {
+    id: `transaction:${transactionId}`,
+    invoiceId: undefined,
+    occurredAt,
+    account: accountName,
+    counterparty: flow === 'OUT' ? text(item.toName) : text(item.fromName),
+    client,
+    direction: flow,
+    type,
+    amount,
+    platformFee,
+    networkFee: walletFee,
+    globalFee,
+    reference: text(item.coelsaCode) || text(item.externalID) || transactionId,
+    status: text(asRecord(item.transactionStatus).name) || 'unknown',
+    source: 'api',
+    transferredAmount: flow === 'IN' ? amount : 0,
+    withdrawalAmount: flow === 'OUT' ? amount : 0,
+    volume: amount,
+    effectiveFeeRate: amount > 0 ? globalFee / amount : 0,
+    raw: item,
   };
 }
 
@@ -277,6 +335,41 @@ export class HgClient {
     const payloads = await this.callBatch('invoices.getInvoiceDetail', ids.map((id) => ({ id })));
     return payloads.map((payload) => asRecord(unwrap(payload)));
   }
+
+  async forEachTransactionPage(options: Pick<HgSyncOptions, 'from' | 'to' | 'cursor' | 'startPage'>, onPage: (transactions: JsonRecord[], progress: HgSyncPageProgress) => Promise<void>): Promise<number> {
+    const { from, to } = options;
+    const seenPages = new Set<string>();
+    let received = 0;
+    let cursor = options.cursor ?? '';
+    for (let page = options.startPage ?? 1; page <= 10_000; page += 1) {
+      const input: JsonRecord = { limit: PAGE_LIMIT };
+      if (cursor) input.cursor = cursor;
+      const payload = asRecord(unwrap(await this.call('transactions.getAll', input)));
+      const batch = Array.isArray(payload.items) ? payload.items.filter(isRecord) : [];
+      // A changing cursor is not sufficient proof of pagination: some providers
+      // return the same first page with a new cursor. Stop instead of looping for
+      // hours and make the integration issue visible to the operator.
+      const pageKey = batch.map((transaction) => text(transaction.id) || text(transaction.externalID) || text(transaction.createdAt)).join('|');
+      if (pageKey && seenPages.has(pageKey)) throw new Error('HG Cash repitió una página de transacciones. La sincronización se detuvo para evitar un bucle.');
+      if (pageKey) seenPages.add(pageKey);
+      const pageDates = batch.map((transaction) => invoiceDate(transaction.externalDate || transaction.createdAt)).filter((date): date is number => date !== undefined);
+      const oldest = pageDates.length ? new Date(Math.min(...pageDates)).toISOString().slice(0, 10) : 'sin fecha';
+      const newest = pageDates.length ? new Date(Math.max(...pageDates)).toISOString().slice(0, 10) : 'sin fecha';
+      console.info(`[HG sync] Página ${page}: ${batch.length} transacciones (${oldest} a ${newest}).`);
+      const matching = batch.filter((transaction) => inRange(transaction.externalDate || transaction.createdAt, from, to));
+      received += matching.length;
+      const start = invoiceDate(from);
+      // transactions.getAll is ordered from newest to oldest. Once an entire page
+      // predates the requested range, later pages cannot contribute any records.
+      const reachedStart = start !== undefined && pageDates.length === batch.length && Math.max(...pageDates) < start;
+      const nextCursor = text(payload.nextCursor);
+      const complete = reachedStart || !nextCursor || nextCursor === cursor || batch.length === 0;
+      await onPage(matching, { page, nextCursor: complete ? undefined : nextCursor, complete });
+      if (complete) break;
+      cursor = nextCursor;
+    }
+    return received;
+  }
 }
 
 export async function syncHgInvoices(options: HgSyncOptions = {}): Promise<HgSyncRecord[]> {
@@ -294,4 +387,18 @@ export async function syncHgInvoices(options: HgSyncOptions = {}): Promise<HgSyn
     });
   }
   return records;
+}
+
+export async function syncHgTransactions(options: HgSyncOptions = {}): Promise<HgSyncRecord[]> {
+  const records: HgSyncRecord[] = [];
+  await syncHgTransactionPages(options, async (page) => { records.push(...page); });
+  return records;
+}
+
+export async function syncHgTransactionPages(options: HgSyncOptions = {}, onPage: (records: HgSyncRecord[], progress: HgSyncPageProgress) => Promise<void>): Promise<number> {
+  const client = new HgClient(options);
+  const userMap = options.userMap ?? parseUserMap(process.env.USER_MAP_JSON);
+  return client.forEachTransactionPage(options, async (transactions, progress) => {
+    await onPage(transactions.map((transaction) => mapTransaction(transaction, userMap)), progress);
+  });
 }

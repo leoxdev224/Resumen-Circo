@@ -163,6 +163,54 @@ export async function readDatabaseStore(defaultConfig: DatabaseConfig): Promise<
   return { config, transfers: transferResult.rows.map(rowToTransfer), syncCheckpoint };
 }
 
+export async function readDatabaseConfig(defaultConfig: DatabaseConfig): Promise<DatabaseConfig> {
+  const database = getPool();
+  await ensureSchema();
+  const result = await database.query('SELECT * FROM audit_config WHERE id = $1', ['default']);
+  const row = result.rows[0];
+  return row ? {
+    walletRate: asNumber(row.wallet_rate),
+    capRates: { IN: asNumber(row.cap_in), OUT: asNumber(row.cap_out) },
+    contractedRates: { TRANSACTION: asNumber(row.contracted_transaction), OUTBOUND: asNumber(row.contracted_outbound), C2C_INTERCOMPANY: asNumber(row.contracted_c2c) },
+    accountRates: row.account_rates ?? {},
+  } : defaultConfig;
+}
+
+export interface DatabaseTransferQuery {
+  from?: string;
+  to?: string;
+  query?: string;
+  onlyDeviation?: boolean;
+  capRates: { IN: number; OUT: number };
+}
+
+/** Bounded audit reads: the UI must never deserialize the complete ledger. */
+export async function readDatabaseTransfers(query: DatabaseTransferQuery, limit = 5_000): Promise<DatabaseTransfer[]> {
+  const database = getPool();
+  await ensureSchema();
+  const clauses: string[] = [];
+  const values: unknown[] = [];
+  const parameter = (value: unknown): string => { values.push(value); return `$${values.length}`; };
+  const auditDate = "COALESCE(NULLIF(period_start, ''), occurred_at::date::text)";
+  if (query.from) clauses.push(`${auditDate} >= ${parameter(query.from)}`);
+  if (query.to) clauses.push(`${auditDate} <= ${parameter(query.to)}`);
+  if (query.query) clauses.push(`concat_ws(' ', account, counterparty, COALESCE(client, ''), id, reference) ILIKE ${parameter(`%${query.query}%`)}`);
+  if (query.onlyDeviation) {
+    const capIn = parameter(query.capRates.IN);
+    const capOut = parameter(query.capRates.OUT);
+    clauses.push(`ABS((amount * CASE direction WHEN 'IN' THEN ${capIn} ELSE ${capOut} END) - global_fee) > 0.01`);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  values.push(limit);
+  const result = await database.query(`
+    SELECT id, occurred_at, account, counterparty, client, direction, type, amount,
+      platform_fee, network_fee, global_fee, reference, status, source, invoice_id,
+      period_start, period_end, transferred_amount, withdrawal_amount, volume, effective_fee_rate
+    FROM transfers ${where} ORDER BY occurred_at DESC LIMIT $${values.length}
+  `, values);
+  return result.rows.map(rowToTransfer);
+}
+
 function parseSyncCheckpoint(value: unknown): DatabaseSyncCheckpoint | undefined {
   return value && typeof value === 'object' && typeof (value as Record<string, unknown>).cursor === 'string'
     && typeof (value as Record<string, unknown>).from === 'string' && typeof (value as Record<string, unknown>).to === 'string'

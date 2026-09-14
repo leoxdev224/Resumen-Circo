@@ -3,7 +3,7 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import express, { type Request, type Response } from 'express';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDatabaseConfigured, readDatabaseStore, readDatabaseSyncState, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint } from './db.js';
+import { isDatabaseConfigured, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint } from './db.js';
 import { LocalAuditStore } from './local-store.js';
 import { syncHgTransactionPages } from './hg.js';
 
@@ -62,6 +62,12 @@ async function readSyncState(): Promise<{ transferCount: number; syncCheckpoint?
   }
   await prepareDatabase();
   return readDatabaseSyncState();
+}
+
+async function readConfig(): Promise<AuditConfig> {
+  if (!isDatabaseConfigured()) return (await localStore.read()).config;
+  await prepareDatabase();
+  return readDatabaseConfig(emptyStore.config);
 }
 
 function mutateStore(mutation: DatabaseMutation): Promise<{ inserted: number }> {
@@ -211,10 +217,10 @@ app.get('/api/auth/status', (req, res) => { const session = currentSession(req);
 app.post('/api/auth/login', (req, res) => { const email = String(req.body?.email ?? '').trim().toLowerCase(); const password = String(req.body?.password ?? ''); if (!adminPasswordHash) return res.status(503).json({ error: 'Falta configurar ADMIN_PASSWORD_HASH en el servidor.' }); if (email !== adminEmail || !validPassword(password)) return res.status(401).json({ error: 'Usuario o contraseña incorrectos.' }); const token = randomBytes(32).toString('hex'); sessions.set(token, { email: adminEmail, expiresAt: Date.now() + sessionDurationMs }); res.cookie(sessionCookie, token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: sessionDurationMs, path: '/' }); res.json({ configured: true, authenticated: true, email: adminEmail }); });
 app.post('/api/auth/logout', (req, res) => { const token = cookieValue(req, sessionCookie); if (token) sessions.delete(token); res.clearCookie(sessionCookie, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/' }); res.json({ configured: Boolean(adminPasswordHash), authenticated: false, email: null }); });
 app.get('/api/health', requireAuth, (_req, res) => res.json({ apiConfigured: Boolean(process.env.HG_TOKEN || process.env.HG_API_TOKEN), databaseConfigured: isDatabaseConfigured(), provider: 'hg-trpc', baseUrl: (process.env.HG_API_BASE_URL ?? 'https://api.hg.cash/trpc/').replace(/\/+$/, '') }));
-app.get('/api/config', requireAuth, async (_req, res) => res.json((await readStore()).config));
-app.put('/api/config', requireAuth, async (req, res) => { const store=await readStore(), update=req.body as Partial<AuditConfig>; store.config={...store.config,...update,walletRate:update.walletRate ?? store.config.walletRate,capRates:{...store.config.capRates,...update.capRates},contractedRates:{...store.config.contractedRates,...update.contractedRates},accountRates:update.accountRates ?? store.config.accountRates}; await mutateStore({ config: store.config }); res.json(store.config); });
-app.get('/api/audit', requireAuth, async (req, res) => { const transfers=filterAudits(await readStore(),req.query); res.json({transfers,summary:summary(transfers)}); });
-app.post('/api/transfers/import', requireAuth, async (req, res) => { const list=(req.body as {transfers?:unknown}).transfers; if(!Array.isArray(list))return res.status(400).json({error:'Esperaba un arreglo transfers.'}); await mutateStore({ transfers: records(list).map(normalize) }); res.status(201).json({imported:list.length,total:(await readStore()).transfers.length}); });
+app.get('/api/config', requireAuth, async (_req, res) => res.json(await readConfig()));
+app.put('/api/config', requireAuth, async (req, res) => { const current=await readConfig(), update=req.body as Partial<AuditConfig>; const config={...current,...update,walletRate:update.walletRate ?? current.walletRate,capRates:{...current.capRates,...update.capRates},contractedRates:{...current.contractedRates,...update.contractedRates},accountRates:update.accountRates ?? current.accountRates}; await mutateStore({ config }); res.json(config); });
+app.get('/api/audit', requireAuth, async (req, res) => { const config=await readConfig(); const store = isDatabaseConfigured() ? { config, transfers: await readDatabaseTransfers({ from: String(req.query.from ?? ''), to: String(req.query.to ?? ''), query: String(req.query.q ?? ''), onlyDeviation: req.query.onlyDeviation === '1', capRates: config.capRates }) } : await readStore(); const transfers=filterAudits(store,req.query); res.json({transfers,summary:summary(transfers)}); });
+app.post('/api/transfers/import', requireAuth, async (req, res) => { const list=(req.body as {transfers?:unknown}).transfers; if(!Array.isArray(list))return res.status(400).json({error:'Esperaba un arreglo transfers.'}); await mutateStore({ transfers: records(list).map(normalize) }); res.status(201).json({imported:list.length,total:(await readSyncState()).transferCount}); });
 app.post('/api/sync', requireAuth, async (req, res, next) => {
   if (syncRunning) return res.status(409).json({ error: 'Ya hay una sincronización en curso. Esperá a que termine; cada página se guarda automáticamente.' });
   syncRunning = true;

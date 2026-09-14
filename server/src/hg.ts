@@ -50,6 +50,10 @@ export interface HgSyncPageProgress {
 const DEFAULT_BASE_URL = 'https://api.hg.cash/trpc/';
 // HG currently rejects larger page sizes; use its compatible maximum.
 const PAGE_LIMIT = 100;
+// Some HG accounts have hundreds of thousands of pages. Keep a finite guard
+// against an unexpected provider loop, but never stop a valid long history at
+// the former 10,000-page ceiling.
+const MAX_TRANSACTION_PAGES = 1_000_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 const RETRIES = 4;
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
@@ -341,7 +345,7 @@ export class HgClient {
     const seenPages = new Set<string>();
     let received = 0;
     let cursor = options.cursor ?? '';
-    for (let page = options.startPage ?? 1; page <= 10_000; page += 1) {
+    for (let page = options.startPage ?? 1; page <= MAX_TRANSACTION_PAGES; page += 1) {
       const input: JsonRecord = { limit: PAGE_LIMIT };
       if (cursor) input.cursor = cursor;
       const payload = asRecord(unwrap(await this.call('transactions.getAll', input)));
@@ -368,7 +372,7 @@ export class HgClient {
       if (complete) break;
       cursor = nextCursor;
     }
-    return received;
+    throw new Error(`HG Cash superó el límite de ${MAX_TRANSACTION_PAGES.toLocaleString('es-AR')} páginas. Se detuvo para evitar un bucle; el cursor quedó guardado.`);
   }
 }
 

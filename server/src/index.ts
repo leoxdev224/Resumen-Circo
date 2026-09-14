@@ -3,7 +3,7 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import express, { type Request, type Response } from 'express';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDatabaseConfigured, readDatabaseStore, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint } from './db.js';
+import { isDatabaseConfigured, readDatabaseStore, readDatabaseSyncState, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint } from './db.js';
 import { LocalAuditStore } from './local-store.js';
 import { syncHgTransactionPages } from './hg.js';
 
@@ -39,8 +39,8 @@ let syncRunning = false;
 async function prepareDatabase(): Promise<void> {
   if (!databaseReady) {
     databaseReady = (async () => {
-      const stored = await readDatabaseStore(emptyStore.config);
-      if (stored.transfers.length === 0 && !stored.syncCheckpoint) {
+      const stored = await readDatabaseSyncState();
+      if (stored.transferCount === 0 && !stored.syncCheckpoint) {
         const legacy = await localStore.read();
         if (legacy.transfers.length > 0 || legacy.syncCheckpoint) await writeDatabaseStore(legacy);
       }
@@ -53,6 +53,15 @@ async function readStore(): Promise<Store> {
   if (!isDatabaseConfigured()) return localStore.read();
   await prepareDatabase();
   return readDatabaseStore(emptyStore.config);
+}
+
+async function readSyncState(): Promise<{ transferCount: number; syncCheckpoint?: DatabaseSyncCheckpoint }> {
+  if (!isDatabaseConfigured()) {
+    const store = await localStore.read();
+    return { transferCount: store.transfers.length, syncCheckpoint: store.syncCheckpoint };
+  }
+  await prepareDatabase();
+  return readDatabaseSyncState();
 }
 
 function mutateStore(mutation: DatabaseMutation): Promise<{ inserted: number }> {
@@ -213,9 +222,9 @@ app.post('/api/sync', requireAuth, async (req, res, next) => {
     const body = req.body as { from?: string; to?: string };
     const from = body.from ?? '';
     const to = body.to ?? '';
-    const store = await readStore();
-    const checkpoint = store.syncCheckpoint?.from === from && store.syncCheckpoint?.to === to ? store.syncCheckpoint : undefined;
-    if (store.syncCheckpoint && !checkpoint) await mutateStore({ syncCheckpoint: null });
+    const state = await readSyncState();
+    const checkpoint = state.syncCheckpoint?.from === from && state.syncCheckpoint?.to === to ? state.syncCheckpoint : undefined;
+    if (state.syncCheckpoint && !checkpoint) await mutateStore({ syncCheckpoint: null });
     if (checkpoint) console.info(`[HG sync] Reanudando desde la página ${checkpoint.page + 1}.`);
     let inserted = 0;
     let lastPage = checkpoint?.page ?? 0;
@@ -229,7 +238,7 @@ app.post('/api/sync', requireAuth, async (req, res, next) => {
       lastPage = progress.page;
       console.info(`[HG sync] Página ${progress.page} guardada: ${incoming.length} movimientos del rango (${Math.round(performance.now() - started)} ms).`);
     });
-    res.json({ received, inserted, total: (await readStore()).transfers.length, pages: lastPage, resumed: Boolean(checkpoint) });
+    res.json({ received, inserted, total: (await readSyncState()).transferCount, pages: lastPage, resumed: Boolean(checkpoint) });
   } catch (error) { next(error); }
   finally { syncRunning = false; }
 });

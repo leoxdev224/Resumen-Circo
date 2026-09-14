@@ -163,6 +163,28 @@ export async function readDatabaseStore(defaultConfig: DatabaseConfig): Promise<
   return { config, transfers: transferResult.rows.map(rowToTransfer), syncCheckpoint };
 }
 
+function parseSyncCheckpoint(value: unknown): DatabaseSyncCheckpoint | undefined {
+  return value && typeof value === 'object' && typeof (value as Record<string, unknown>).cursor === 'string'
+    && typeof (value as Record<string, unknown>).from === 'string' && typeof (value as Record<string, unknown>).to === 'string'
+    && typeof (value as Record<string, unknown>).page === 'number' && typeof (value as Record<string, unknown>).updatedAt === 'string'
+    ? value as DatabaseSyncCheckpoint
+    : undefined;
+}
+
+/** Small metadata queries for long-running syncs. Never load the transfer history. */
+export async function readDatabaseSyncState(): Promise<{ transferCount: number; syncCheckpoint?: DatabaseSyncCheckpoint }> {
+  const database = getPool();
+  await ensureSchema();
+  const [configResult, countResult] = await Promise.all([
+    database.query('SELECT sync_state FROM audit_config WHERE id = $1', ['default']),
+    database.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM transfers'),
+  ]);
+  return {
+    transferCount: Number(countResult.rows[0]?.count ?? 0),
+    syncCheckpoint: parseSyncCheckpoint(configResult.rows[0]?.sync_state),
+  };
+}
+
 export async function writeDatabaseMutation(mutation: DatabaseMutation, defaultConfig: DatabaseConfig): Promise<{ inserted: number }> {
   const database = getPool();
   await ensureSchema();

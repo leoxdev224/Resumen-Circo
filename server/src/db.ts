@@ -207,6 +207,12 @@ export interface DatabaseAuditSummary {
   accounts: DatabaseAuditAccountSummary[];
 }
 
+export interface DatabaseBillingDay {
+  date: string;
+  amount: number;
+  count: number;
+}
+
 function buildTransferWhere(query: DatabaseTransferQuery): { where: string; values: unknown[]; parameter: (value: unknown) => string } {
   const clauses: string[] = [];
   const values: unknown[] = [];
@@ -287,6 +293,25 @@ export async function readDatabaseAuditSummary(query: DatabaseTransferQuery): Pr
       return { account: String(account.account), count: asNumber(account.count), inbound: asNumber(account.inbound), outbound: asNumber(account.outbound), charged, expected, deviation: expected - charged };
     }),
   };
+}
+
+/** Daily inbound volume for every account owned by one HG visualizer. */
+export async function readDatabaseViewerBilling(email: string, from: string, to: string): Promise<DatabaseBillingDay[]> {
+  const database = getPool();
+  await ensureSchema();
+  const result = await database.query(`
+    SELECT (t.occurred_at AT TIME ZONE 'UTC')::date::text AS date,
+      COALESCE(SUM(COALESCE(t.transferred_amount, t.amount)), 0)::text AS amount,
+      COUNT(*)::text AS count
+    FROM transfers t
+    WHERE t.direction = 'IN'
+      AND LOWER(COALESCE(t.raw #>> '{account,user,email}', '')) = LOWER($1)
+      AND (t.occurred_at AT TIME ZONE 'UTC')::date >= $2::date
+      AND (t.occurred_at AT TIME ZONE 'UTC')::date <= $3::date
+    GROUP BY (t.occurred_at AT TIME ZONE 'UTC')::date
+    ORDER BY (t.occurred_at AT TIME ZONE 'UTC')::date
+  `, [email, from, to]);
+  return result.rows.map((row) => ({ date: String(row.date), amount: asNumber(row.amount), count: asNumber(row.count) }));
 }
 
 function parseSyncCheckpoint(value: unknown): DatabaseSyncCheckpoint | undefined {

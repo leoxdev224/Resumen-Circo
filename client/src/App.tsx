@@ -1,8 +1,8 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { getAudit, getAuthStatus, getConfig, getHealth, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
-import type { AccountSummary, AuditResponse, AuthStatus, Config, Summary, Transfer } from './types';
+import { getAudit, getAuthStatus, getConfig, getHealth, getViewerBilling, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
+import type { AccountSummary, AuditResponse, AuthStatus, BillingReport, Config, Summary, Transfer } from './types';
 
-type View = 'summary' | 'daily' | 'transactions' | 'config';
+type View = 'summary' | 'daily' | 'transactions' | 'billing' | 'config';
 type Flow = { inbound: number; outbound: number };
 
 const money = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', maximumFractionDigits: 2 });
@@ -83,6 +83,8 @@ export default function App() {
   const [apiReady, setApiReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [viewerEmail, setViewerEmail] = useState('Martin.cuentaa1@gmail.com');
+  const [billing, setBilling] = useState<BillingReport | null>(null);
   const params = useMemo(() => { const value = new URLSearchParams(); if (from) value.set('from', from); if (to) value.set('to', to); if (query) value.set('q', query); if (onlyDeviation) value.set('onlyDeviation', '1'); return value; }, [from, to, query, onlyDeviation]);
   const load = useCallback(async () => { try { setAudit(await getAudit(params)); } catch (error) { setNotice((error as Error).message); } }, [params]);
 
@@ -146,6 +148,12 @@ export default function App() {
     finally { setBusy(false); }
   }
 
+  async function loadBilling(): Promise<void> {
+    try { setBusy(true); setBilling(await getViewerBilling(viewerEmail)); setNotice('Facturación por período actualizada.'); }
+    catch (error) { setNotice((error as Error).message); }
+    finally { setBusy(false); }
+  }
+
   async function updateRules(nextConfig: Config = config): Promise<void> {
     try { setBusy(true); const updated = await saveConfig({ walletRate: nextConfig.walletRate, capRates: nextConfig.capRates, contractedRates: nextConfig.contractedRates }); setConfig(updated); setNotice('Reglas actualizadas.'); await load(); }
     catch (error) { setNotice((error as Error).message); }
@@ -166,7 +174,7 @@ export default function App() {
   return <>
     <header>
       <div className="brand"><b>C</b>circo<span>/audit</span></div>
-      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>{label}</button>)}</nav>
+      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['billing', 'Facturación'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>{label}</button>)}</nav>
       <div className="header-actions"><span className="user-pill">{auth.email}</span><button className="link" onClick={() => void signOut()}>Salir</button><div className={`status ${apiReady ? 'ready' : ''}`}><i /> {apiReady ? 'API lista' : 'Modo local'}</div></div>
     </header>
     <main>
@@ -177,6 +185,7 @@ export default function App() {
       {view === 'summary' && <SummaryView summary={audit.summary} onExport={() => exportCsv(audit.transfers)} onConfig={() => setView('config')} onAccountSelect={selectAccount} config={config} />}
       {view === 'daily' && <DailyView rows={rows} />}
       {view === 'transactions' && <TransactionsView transfers={audit.transfers} onExport={() => exportCsv(audit.transfers)} />}
+      {view === 'billing' && <BillingView email={viewerEmail} setEmail={setViewerEmail} report={billing} load={() => void loadBilling()} busy={busy} />}
       {view === 'config' && <ConfigView config={config} setConfig={setConfig} save={(nextConfig) => void updateRules(nextConfig)} busy={busy} />}
     </main>
   </>;
@@ -212,6 +221,27 @@ function DailyView({ rows }: { rows: Array<{ date: string; account: string; invo
 
 function TransactionsView({ transfers, onExport }: { transfers: Transfer[]; onExport: () => void }) {
   return <section className="panel"><div className="panel-head"><div><p className="eyebrow">DETALLE</p><h2>Registros auditados</h2></div><div className="actions"><small>{transfers.length.toLocaleString('es-AR')} registros</small><button className="link" onClick={onExport}>Exportar CSV</button></div></div><div className="scroll"><table><thead><tr><th>Fecha</th><th>Cuenta</th><th>Entrante</th><th>Saliente</th><th>Total</th><th>Plataforma</th><th>COELSA</th><th>Global</th><th>Esperado</th><th>Desvío</th><th>Referencia</th></tr></thead><tbody>{transfers.length === 0 ? <tr><td colSpan={11} className="empty">No hay movimientos para estos filtros.</td></tr> : transfers.map((transfer) => { const values = flow(transfer); return <tr key={transfer.id}><td>{new Date(transfer.occurredAt).toLocaleString('es-AR', { dateStyle: 'short', timeStyle: 'short' })}</td><td>{transfer.account}</td><td>{format(values.inbound)}</td><td>{format(values.outbound)}</td><td>{format(transfer.amount)}</td><td>{format(transfer.platformFee)}</td><td>{format(transfer.networkFee)}</td><td>{format(transfer.globalFee)}</td><td>{format(transfer.expectedGlobalFee)}</td><td className={transfer.deviation < -.01 ? 'negative' : transfer.deviation > .01 ? 'positive' : ''}>{format(transfer.deviation)}</td><td>{transfer.reference}</td></tr>; })}</tbody></table></div></section>;
+}
+
+const billingPeriods = [
+  ['2026-05-15', '2026-05-21'], ['2026-05-22', '2026-05-28'], ['2026-05-29', '2026-06-04'],
+  ['2026-06-05', '2026-06-11'], ['2026-06-12', '2026-06-18'], ['2026-06-19', '2026-06-25'],
+  ['2026-06-26', '2026-07-02'], ['2026-07-03', '2026-07-09'], ['2026-07-10', '2026-07-17'],
+  ['2026-07-18', '2026-07-24'], ['2026-07-25', '2026-07-31'], ['2026-08-01', '2026-08-07'],
+  ['2026-08-08', '2026-08-14'], ['2026-08-15', '2026-08-21'], ['2026-08-22', '2026-08-28'],
+  ['2026-08-29', '2026-09-04'], ['2026-09-05', '2026-09-11'], ['2026-09-12', '2026-09-18'],
+  ['2026-09-19', '2026-09-25'], ['2026-09-26', '2026-09-30'],
+] as const;
+
+function shortDate(value: string): string { const [year, month, day] = value.split('-'); return `${day}/${month}/${year}`; }
+
+function BillingView({ email, setEmail, report, load, busy }: { email: string; setEmail: (value: string) => void; report: BillingReport | null; load: () => void; busy: boolean }) {
+  const totals = new Map<string, { amount: number; count: number }>();
+  for (const [from, to] of billingPeriods) {
+    const days = report?.days.filter((day) => day.date >= from && day.date <= to) ?? [];
+    totals.set(`${from}:${to}`, days.reduce((total, day) => ({ amount: total.amount + day.amount, count: total.count + day.count }), { amount: 0, count: 0 }));
+  }
+  return <section className="panel"><div className="panel-head"><div><p className="eyebrow">FACTURACIÓN MOVIDA</p><h2>Entrante por período y visualizador</h2></div></div><div className="filters"><label className="search">Visualizador<input value={email} onChange={(event) => setEmail(event.target.value)} placeholder="correo@ejemplo.com" /></label><button className="primary" disabled={busy} onClick={load}>{busy ? 'Calculando…' : 'Calcular períodos'}</button></div><p>Incluye únicamente movimientos entrantes de todas las cuentas asociadas al correo indicado.</p><div className="scroll"><table><thead><tr><th>Período</th><th>Facturación movida</th><th>Transacciones</th></tr></thead><tbody>{billingPeriods.map(([from, to]) => { const total = totals.get(`${from}:${to}`)!; return <tr key={from}><td>{shortDate(from)} al {shortDate(to)}</td><td><strong>{report ? format(total.amount) : '—'}</strong></td><td>{report ? total.count.toLocaleString('es-AR') : '—'}</td></tr>; })}</tbody></table></div></section>;
 }
 
 function ConfigView({ config, setConfig, save, busy }: { config: Config; setConfig: (value: Config) => void; save: (value: Config) => void; busy: boolean }) {

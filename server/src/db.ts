@@ -57,7 +57,7 @@ export function isDatabaseConfigured(): boolean {
 function getPool(): Pool {
   if (!isDatabaseConfigured()) throw new Error('La base de datos no está configurada.');
   if (!pool) {
-    pool = new Pool({ connectionString: process.env.DATABASE_URL!.trim(), max: 5, connectionTimeoutMillis: 10_000 });
+    pool = new Pool({ connectionString: process.env.DATABASE_URL!.trim(), max: 5, connectionTimeoutMillis: 60_000 });
   }
   return pool;
 }
@@ -220,9 +220,10 @@ function buildTransferWhere(query: DatabaseTransferQuery): { where: string; valu
   const clauses: string[] = [];
   const values: unknown[] = [];
   const parameter = (value: unknown): string => { values.push(value); return `$${values.length}`; };
-  const auditDate = "COALESCE(NULLIF(t.period_start, ''), t.occurred_at::date::text)";
-  if (query.from) clauses.push(`${auditDate} >= ${parameter(query.from)}`);
-  if (query.to) clauses.push(`${auditDate} <= ${parameter(query.to)}`);
+  // The live ledger is filtered by transaction time. These range predicates can
+  // use transfers_occurred_at_idx, unlike casting every row to date/text.
+  if (query.from) clauses.push(`t.occurred_at >= (${parameter(query.from)}::text || 'T00:00:00Z')::timestamptz`);
+  if (query.to) clauses.push(`t.occurred_at < (((${parameter(query.to)}::text)::date + 1)::text || 'T00:00:00Z')::timestamptz`);
   if (query.query) clauses.push(`concat_ws(' ', t.account, t.counterparty, COALESCE(t.client, ''), t.id, t.reference) ILIKE ${parameter(`%${query.query}%`)}`);
   if (query.onlyDeviation) {
     const capIn = parameter(query.capRates.IN);
@@ -251,37 +252,25 @@ export async function readDatabaseTransfers(query: DatabaseTransferQuery, limit 
 export async function readDatabaseAuditSummary(query: DatabaseTransferQuery): Promise<DatabaseAuditSummary> {
   const database = getPool();
   await ensureSchema();
-  const totalsFilter = buildTransferWhere(query);
-  const capIn = totalsFilter.parameter(query.capRates.IN);
-  const capOut = totalsFilter.parameter(query.capRates.OUT);
+  const filter = buildTransferWhere(query);
+  const capIn = filter.parameter(query.capRates.IN);
+  const capOut = filter.parameter(query.capRates.OUT);
   const inbound = "COALESCE(t.transferred_amount, CASE WHEN t.direction = 'IN' THEN t.amount ELSE 0 END)";
   const outbound = "COALESCE(t.withdrawal_amount, CASE WHEN t.direction = 'OUT' THEN t.amount ELSE 0 END)";
   const expected = `t.amount * CASE t.direction WHEN 'IN' THEN ${capIn}::numeric ELSE ${capOut}::numeric END`;
-  const totals = database.query(`
-    SELECT COUNT(*)::text AS count,
+  const result = await database.query(`
+    SELECT t.account, GROUPING(t.account) AS total_row, COUNT(*)::text AS count,
       COALESCE(SUM(${inbound}), 0)::text AS inbound,
       COALESCE(SUM(${outbound}), 0)::text AS outbound,
       COALESCE(SUM(t.global_fee), 0)::text AS charged,
       COALESCE(SUM(${expected}), 0)::text AS expected,
       COUNT(DISTINCT t.account)::text AS account_count,
       COUNT(DISTINCT COALESCE(NULLIF(t.client, ''), NULLIF(t.counterparty, ''), t.account))::text AS client_count
-    FROM transfers t ${totalsFilter.where}
-  `, totalsFilter.values);
-  const accountsFilter = buildTransferWhere(query);
-  const accountCapIn = accountsFilter.parameter(query.capRates.IN);
-  const accountCapOut = accountsFilter.parameter(query.capRates.OUT);
-  const accountExpected = `t.amount * CASE t.direction WHEN 'IN' THEN ${accountCapIn}::numeric ELSE ${accountCapOut}::numeric END`;
-  const accounts = database.query(`
-    SELECT t.account, COUNT(*)::text AS count,
-      COALESCE(SUM(${inbound}), 0)::text AS inbound,
-      COALESCE(SUM(${outbound}), 0)::text AS outbound,
-      COALESCE(SUM(t.global_fee), 0)::text AS charged,
-      COALESCE(SUM(${accountExpected}), 0)::text AS expected
-    FROM transfers t ${accountsFilter.where}
-    GROUP BY t.account ORDER BY (SUM(${accountExpected}) - SUM(t.global_fee)) ASC
-  `, accountsFilter.values);
-  const [totalsResult, accountsResult] = await Promise.all([totals, accounts]);
-  const row = totalsResult.rows[0] ?? {};
+    FROM transfers t ${filter.where}
+    GROUP BY GROUPING SETS ((t.account), ())
+    ORDER BY GROUPING(t.account) DESC, (SUM(${expected}) - SUM(t.global_fee)) ASC
+  `, filter.values);
+  const row = result.rows.find((item) => Number(item.total_row) === 1) ?? {};
   const inboundTotal = asNumber(row.inbound);
   const outboundTotal = asNumber(row.outbound);
   const expectedTotal = asNumber(row.expected);
@@ -290,7 +279,7 @@ export async function readDatabaseAuditSummary(query: DatabaseTransferQuery): Pr
     count: asNumber(row.count), inbound: inboundTotal, outbound: outboundTotal, net: inboundTotal - outboundTotal,
     charged: chargedTotal, expected: expectedTotal, deviation: expectedTotal - chargedTotal,
     accountCount: asNumber(row.account_count), clientCount: asNumber(row.client_count),
-    accounts: accountsResult.rows.map((account) => {
+    accounts: result.rows.filter((item) => Number(item.total_row) === 0).map((account) => {
       const expected = asNumber(account.expected);
       const charged = asNumber(account.charged);
       return { account: String(account.account), count: asNumber(account.count), inbound: asNumber(account.inbound), outbound: asNumber(account.outbound), charged, expected, deviation: expected - charged };

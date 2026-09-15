@@ -251,6 +251,9 @@ app.post('/api/sync', requireAuth, async (req, res, next) => {
 app.get('/healthz', (_req, res) => res.status(200).json({ ok: true }));
 app.use(express.static(CLIENT_DIST));
 app.use((req, res, next) => { if (req.method === 'GET' && !req.path.startsWith('/api')) { res.sendFile(resolve(CLIENT_DIST, 'index.html')); return; } next(); });
-app.use((error: Error, _req: Request, res: Response, _next: express.NextFunction) => { res.status(500).json({ error: error.message || 'Error inesperado.' }); });
+app.use((error: Error, req: Request, res: Response, _next: express.NextFunction) => {
+  console.error(`[API] ${req.method} ${req.path} falló:`, error);
+  res.status(500).json({ error: error.message || 'Error inesperado.' });
+});
 export default app;
 if (!process.env.VERCEL) app.listen(port, () => console.log(`API de auditoría en http://localhost:${port}`));

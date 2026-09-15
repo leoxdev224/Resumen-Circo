@@ -218,7 +218,7 @@ function buildTransferWhere(query: DatabaseTransferQuery): { where: string; valu
   if (query.onlyDeviation) {
     const capIn = parameter(query.capRates.IN);
     const capOut = parameter(query.capRates.OUT);
-    clauses.push(`ABS((t.amount * CASE t.direction WHEN 'IN' THEN ${capIn} ELSE ${capOut} END) - t.global_fee) > 0.01`);
+    clauses.push(`ABS((t.amount * CASE t.direction WHEN 'IN' THEN ${capIn}::numeric ELSE ${capOut}::numeric END) - t.global_fee) > 0.01`);
   }
   return { where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', values, parameter };
 }
@@ -247,7 +247,7 @@ export async function readDatabaseAuditSummary(query: DatabaseTransferQuery): Pr
   const capOut = totalsFilter.parameter(query.capRates.OUT);
   const inbound = "COALESCE(t.transferred_amount, CASE WHEN t.direction = 'IN' THEN t.amount ELSE 0 END)";
   const outbound = "COALESCE(t.withdrawal_amount, CASE WHEN t.direction = 'OUT' THEN t.amount ELSE 0 END)";
-  const expected = `t.amount * CASE t.direction WHEN 'IN' THEN ${capIn} ELSE ${capOut} END`;
+  const expected = `t.amount * CASE t.direction WHEN 'IN' THEN ${capIn}::numeric ELSE ${capOut}::numeric END`;
   const totals = database.query(`
     SELECT COUNT(*)::text AS count,
       COALESCE(SUM(${inbound}), 0)::text AS inbound,
@@ -261,7 +261,7 @@ export async function readDatabaseAuditSummary(query: DatabaseTransferQuery): Pr
   const accountsFilter = buildTransferWhere(query);
   const accountCapIn = accountsFilter.parameter(query.capRates.IN);
   const accountCapOut = accountsFilter.parameter(query.capRates.OUT);
-  const accountExpected = `t.amount * CASE t.direction WHEN 'IN' THEN ${accountCapIn} ELSE ${accountCapOut} END`;
+  const accountExpected = `t.amount * CASE t.direction WHEN 'IN' THEN ${accountCapIn}::numeric ELSE ${accountCapOut}::numeric END`;
   const accounts = database.query(`
     SELECT t.account, COUNT(*)::text AS count,
       COALESCE(SUM(${inbound}), 0)::text AS inbound,

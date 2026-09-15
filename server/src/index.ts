@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { isDatabaseConfigured, readDatabaseAuditSummary, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, readDatabaseViewerBilling, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint } from './db.js';
 import { LocalAuditStore } from './local-store.js';
 import { syncHgTransactionPages } from './hg.js';
+import { viewerAccounts } from './viewer-accounts.js';
 
 type Direction = 'IN' | 'OUT';
 type FeeType = 'TRANSACTION' | 'OUTBOUND' | 'C2C_INTERCOMPANY';
@@ -226,7 +227,9 @@ app.get('/api/billing/viewer', requireAuth, async (req, res) => {
   const from = String(req.query.from ?? '2026-05-15');
   const to = String(req.query.to ?? '2026-09-30');
   if (!email || !email.includes('@')) return res.status(400).json({ error: 'Ingresá un correo de visualizador válido.' });
-  res.json({ email, from, to, days: await readDatabaseViewerBilling(email, from, to) });
+  const accounts = viewerAccounts[email];
+  if (!accounts) return res.status(404).json({ error: 'No hay una lista de cuentas configurada para ese visualizador.' });
+  res.json({ email, from, to, accountCount: accounts.length, days: await readDatabaseViewerBilling(accounts, from, to) });
 });
 app.post('/api/transfers/import', requireAuth, async (req, res) => { const list=(req.body as {transfers?:unknown}).transfers; if(!Array.isArray(list))return res.status(400).json({error:'Esperaba un arreglo transfers.'}); await mutateStore({ transfers: records(list).map(normalize) }); res.status(201).json({imported:list.length,total:(await readSyncState()).transferCount}); });
 app.post('/api/sync', requireAuth, async (req, res, next) => {

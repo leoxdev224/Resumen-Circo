@@ -174,7 +174,7 @@ export default function App() {
   return <>
     <header>
       <div className="brand"><b>C</b>circo<span>/audit</span></div>
-      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['billing', 'Facturación'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>{label}</button>)}</nav>
+      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['billing', 'Facturación'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => { setView(key); if (key === 'billing' && !billing) void loadBilling(); }}>{label}</button>)}</nav>
       <div className="header-actions"><span className="user-pill">{auth.email}</span><button className="link" onClick={() => void signOut()}>Salir</button><div className={`status ${apiReady ? 'ready' : ''}`}><i /> {apiReady ? 'API lista' : 'Modo local'}</div></div>
     </header>
     <main>
@@ -236,12 +236,12 @@ const billingPeriods = [
 function shortDate(value: string): string { const [year, month, day] = value.split('-'); return `${day}/${month}/${year}`; }
 
 function BillingView({ email, setEmail, report, load, busy }: { email: string; setEmail: (value: string) => void; report: BillingReport | null; load: () => void; busy: boolean }) {
-  const totals = new Map<string, { amount: number; count: number }>();
+  const totals = new Map<string, { amount: number; walletFee: number; platformFee: number; globalFee: number; count: number }>();
   for (const [from, to] of billingPeriods) {
     const days = report?.days.filter((day) => day.date >= from && day.date <= to) ?? [];
-    totals.set(`${from}:${to}`, days.reduce((total, day) => ({ amount: total.amount + day.amount, count: total.count + day.count }), { amount: 0, count: 0 }));
+    totals.set(`${from}:${to}`, days.reduce((total, day) => ({ amount: total.amount + day.amount, walletFee: total.walletFee + day.walletFee, platformFee: total.platformFee + day.platformFee, globalFee: total.globalFee + day.globalFee, count: total.count + day.count }), { amount: 0, walletFee: 0, platformFee: 0, globalFee: 0, count: 0 }));
   }
-  return <section className="panel"><div className="panel-head"><div><p className="eyebrow">FACTURACIÓN MOVIDA</p><h2>Entrante por período y visualizador</h2></div></div><div className="filters"><label className="search">Visualizador<input value={email} onChange={(event) => setEmail(event.target.value)} placeholder="correo@ejemplo.com" /></label><button className="primary" disabled={busy} onClick={load}>{busy ? 'Calculando…' : 'Calcular períodos'}</button></div><p>Incluye únicamente movimientos entrantes de todas las cuentas asociadas al correo indicado.</p><div className="scroll"><table><thead><tr><th>Período</th><th>Facturación movida</th><th>Transacciones</th></tr></thead><tbody>{billingPeriods.map(([from, to]) => { const total = totals.get(`${from}:${to}`)!; return <tr key={from}><td>{shortDate(from)} al {shortDate(to)}</td><td><strong>{report ? format(total.amount) : '—'}</strong></td><td>{report ? total.count.toLocaleString('es-AR') : '—'}</td></tr>; })}</tbody></table></div></section>;
+  return <section className="panel"><div className="panel-head"><div><p className="eyebrow">FACTURACIÓN MOVIDA</p><h2>Control por período y visualizador</h2></div></div><div className="filters"><label className="search">Visualizador<input value={email} onChange={(event) => setEmail(event.target.value)} placeholder="correo@ejemplo.com" /></label><button className="primary" disabled={busy} onClick={load}>{busy ? 'Calculando…' : 'Calcular períodos'}</button></div><p>{report ? `${report.accountCount} cuentas configuradas. ` : ''}Incluye únicamente movimientos entrantes de las cajas visibles para este visualizador.</p><div className="scroll"><table><thead><tr><th>Período</th><th>Ingresos</th><th>Fee billetera / COELSA</th><th>Fee plataforma</th><th>Fee global</th><th>Transacciones</th></tr></thead><tbody>{billingPeriods.map(([from, to]) => { const total = totals.get(`${from}:${to}`)!; return <tr key={from}><td>{shortDate(from)} al {shortDate(to)}</td><td><strong>{report ? format(total.amount) : '—'}</strong></td><td>{report ? format(total.walletFee) : '—'}</td><td>{report ? format(total.platformFee) : '—'}</td><td>{report ? format(total.globalFee) : '—'}</td><td>{report ? total.count.toLocaleString('es-AR') : '—'}</td></tr>; })}</tbody></table></div></section>;
 }
 
 function ConfigView({ config, setConfig, save, busy }: { config: Config; setConfig: (value: Config) => void; save: (value: Config) => void; busy: boolean }) {

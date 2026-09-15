@@ -210,6 +210,9 @@ export interface DatabaseAuditSummary {
 export interface DatabaseBillingDay {
   date: string;
   amount: number;
+  walletFee: number;
+  platformFee: number;
+  globalFee: number;
   count: number;
 }
 
@@ -295,23 +298,29 @@ export async function readDatabaseAuditSummary(query: DatabaseTransferQuery): Pr
   };
 }
 
-/** Daily inbound volume for every account owned by one HG visualizer. */
-export async function readDatabaseViewerBilling(email: string, from: string, to: string): Promise<DatabaseBillingDay[]> {
+/** Daily inbound volume and fees for an explicit set of HG accounts. */
+export async function readDatabaseViewerBilling(accounts: string[], from: string, to: string): Promise<DatabaseBillingDay[]> {
   const database = getPool();
   await ensureSchema();
   const result = await database.query(`
     SELECT (t.occurred_at AT TIME ZONE 'UTC')::date::text AS date,
       COALESCE(SUM(COALESCE(t.transferred_amount, t.amount)), 0)::text AS amount,
+      COALESCE(SUM(t.network_fee), 0)::text AS wallet_fee,
+      COALESCE(SUM(t.platform_fee), 0)::text AS platform_fee,
+      COALESCE(SUM(t.global_fee), 0)::text AS global_fee,
       COUNT(*)::text AS count
     FROM transfers t
     WHERE t.direction = 'IN'
-      AND LOWER(COALESCE(t.raw #>> '{account,user,email}', '')) = LOWER($1)
-      AND (t.occurred_at AT TIME ZONE 'UTC')::date >= $2::date
-      AND (t.occurred_at AT TIME ZONE 'UTC')::date <= $3::date
+      AND t.account = ANY($1::text[])
+      AND t.occurred_at >= ($2 || 'T00:00:00Z')::timestamptz
+      AND t.occurred_at < (($3::date + 1)::text || 'T00:00:00Z')::timestamptz
     GROUP BY (t.occurred_at AT TIME ZONE 'UTC')::date
     ORDER BY (t.occurred_at AT TIME ZONE 'UTC')::date
-  `, [email, from, to]);
-  return result.rows.map((row) => ({ date: String(row.date), amount: asNumber(row.amount), count: asNumber(row.count) }));
+  `, [accounts, from, to]);
+  return result.rows.map((row) => ({
+    date: String(row.date), amount: asNumber(row.amount), walletFee: asNumber(row.wallet_fee),
+    platformFee: asNumber(row.platform_fee), globalFee: asNumber(row.global_fee), count: asNumber(row.count),
+  }));
 }
 
 function parseSyncCheckpoint(value: unknown): DatabaseSyncCheckpoint | undefined {

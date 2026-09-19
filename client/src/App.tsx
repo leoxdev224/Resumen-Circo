@@ -2,8 +2,10 @@ import { ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { getAudit, getAuthStatus, getConfig, getHealth, getViewerBilling, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
 import type { AccountSummary, AuditResponse, AuthStatus, BillingReport, Config, Summary, Transfer } from './types';
 
-type View = 'summary' | 'daily' | 'transactions' | 'billing' | 'config';
+type View = 'summary' | 'daily' | 'transactions' | 'billing' | 'commissions' | 'config';
 type Flow = { inbound: number; outbound: number };
+type CommissionPeriod = 'day' | 'week' | 'month';
+type CommissionRow = { period: string; account: string; count: number; volume: number; charged: number; expected: number; difference: number; effectiveRate: number; rateChange: number | null };
 
 const money = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', maximumFractionDigits: 2 });
 const pct = new Intl.NumberFormat('es-AR', { style: 'percent', minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -66,6 +68,58 @@ function dailyRows(transfers: Transfer[]): Array<{ date: string; account: string
     rows.set(key, row);
   }
   return [...rows.values()].sort((a, b) => b.date.localeCompare(a.date) || a.account.localeCompare(b.account, 'es-AR'));
+}
+
+function weekStart(date: string): string {
+  const [year, month, day] = date.split('-').map(Number);
+  const value = new Date(Date.UTC(year, month - 1, day));
+  const daysSinceMonday = (value.getUTCDay() + 6) % 7;
+  value.setUTCDate(value.getUTCDate() - daysSinceMonday);
+  return value.toISOString().slice(0, 10);
+}
+
+function commissionPeriod(date: string, period: CommissionPeriod): string {
+  if (period === 'month') return date.slice(0, 7);
+  if (period === 'week') return weekStart(date);
+  return date;
+}
+
+function commissionRows(transfers: Transfer[], period: CommissionPeriod): CommissionRow[] {
+  const grouped = new Map<string, Omit<CommissionRow, 'effectiveRate' | 'rateChange'>>();
+  for (const transfer of transfers) {
+    const date = (transfer.periodStart || transfer.occurredAt).slice(0, 10);
+    const account = transfer.account || 'Sin cuenta';
+    const periodKey = commissionPeriod(date, period);
+    const key = `${periodKey}::${account}`;
+    const row = grouped.get(key) ?? { period: periodKey, account, count: 0, volume: 0, charged: 0, expected: 0, difference: 0 };
+    row.count += 1;
+    row.volume += transfer.volume ?? transfer.amount;
+    row.charged += transfer.globalFee;
+    row.expected += transfer.expectedGlobalFee;
+    row.difference += transfer.globalFee - transfer.expectedGlobalFee;
+    grouped.set(key, row);
+  }
+
+  const rows: CommissionRow[] = [...grouped.values()].map((row) => ({ ...row, effectiveRate: row.volume ? row.charged / row.volume : 0, rateChange: null }));
+  const byAccount = new Map<string, CommissionRow[]>();
+  for (const row of rows) byAccount.set(row.account, [...(byAccount.get(row.account) ?? []), row]);
+  for (const accountRows of byAccount.values()) {
+    accountRows.sort((a, b) => a.period.localeCompare(b.period));
+    accountRows.forEach((row, index) => { row.rateChange = index ? row.effectiveRate - accountRows[index - 1].effectiveRate : null; });
+  }
+  return rows.sort((a, b) => b.period.localeCompare(a.period) || a.account.localeCompare(b.account, 'es-AR'));
+}
+
+function commissionPeriodLabel(value: string, period: CommissionPeriod): string {
+  if (period === 'month') { const [year, month] = value.split('-'); return `${month}/${year}`; }
+  if (period === 'week') return `Semana ${shortDate(value)}`;
+  return shortDate(value);
+}
+
+function rateChangeLabel(value: number | null): string {
+  if (value === null) return '—';
+  const points = value * 100;
+  return `${points > 0 ? '+' : ''}${points.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} pp`;
 }
 
 export default function App() {
@@ -174,7 +228,7 @@ export default function App() {
   return <>
     <header>
       <div className="brand"><b>C</b>circo<span>/audit</span></div>
-      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['billing', 'Facturación'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => { setView(key); if (key === 'billing' && !billing) void loadBilling(); }}>{label}</button>)}</nav>
+      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['billing', 'Facturación'], ['commissions', 'Comisiones'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => { setView(key); if (key === 'billing' && !billing) void loadBilling(); }}>{label}</button>)}</nav>
       <div className="header-actions"><span className="user-pill">{auth.email}</span><button className="link" onClick={() => void signOut()}>Salir</button><div className={`status ${apiReady ? 'ready' : ''}`}><i /> {apiReady ? 'API lista' : 'Modo local'}</div></div>
     </header>
     <main>
@@ -186,6 +240,7 @@ export default function App() {
       {view === 'daily' && <DailyView rows={rows} />}
       {view === 'transactions' && <TransactionsView transfers={audit.transfers} onExport={() => exportCsv(audit.transfers)} />}
       {view === 'billing' && <BillingView email={viewerEmail} setEmail={setViewerEmail} report={billing} load={() => void loadBilling()} busy={busy} />}
+      {view === 'commissions' && <CommissionsView transfers={audit.transfers} />}
       {view === 'config' && <ConfigView config={config} setConfig={setConfig} save={(nextConfig) => void updateRules(nextConfig)} busy={busy} />}
     </main>
   </>;
@@ -242,6 +297,17 @@ function BillingView({ email, setEmail, report, load, busy }: { email: string; s
     totals.set(`${from}:${to}`, days.reduce((total, day) => ({ amount: total.amount + day.amount, walletFee: total.walletFee + day.walletFee, platformFee: total.platformFee + day.platformFee, globalFee: total.globalFee + day.globalFee, count: total.count + day.count }), { amount: 0, walletFee: 0, platformFee: 0, globalFee: 0, count: 0 }));
   }
   return <section className="panel"><div className="panel-head"><div><p className="eyebrow">FACTURACIÓN MOVIDA</p><h2>Control por período y visualizador</h2></div></div><div className="filters"><label className="search">Visualizador<input value={email} onChange={(event) => setEmail(event.target.value)} placeholder="correo@ejemplo.com" /></label><button className="primary" disabled={busy} onClick={load}>{busy ? 'Calculando…' : 'Calcular períodos'}</button></div><p>{report ? `${report.accountCount} cuentas configuradas. ` : ''}Incluye únicamente movimientos entrantes de las cajas visibles para este visualizador.</p><div className="scroll"><table><thead><tr><th>Período</th><th>Ingresos</th><th>Fee billetera / COELSA</th><th>Fee plataforma</th><th>Fee global</th><th>Transacciones</th></tr></thead><tbody>{billingPeriods.map(([from, to]) => { const total = totals.get(`${from}:${to}`)!; return <tr key={from}><td>{shortDate(from)} al {shortDate(to)}</td><td><strong>{report ? format(total.amount) : '—'}</strong></td><td>{report ? format(total.walletFee) : '—'}</td><td>{report ? format(total.platformFee) : '—'}</td><td>{report ? format(total.globalFee) : '—'}</td><td>{report ? total.count.toLocaleString('es-AR') : '—'}</td></tr>; })}</tbody></table></div></section>;
+}
+
+function CommissionsView({ transfers }: { transfers: Transfer[] }) {
+  const [period, setPeriod] = useState<CommissionPeriod>('day');
+  const rows = useMemo(() => commissionRows(transfers, period), [transfers, period]);
+  const totals = useMemo(() => rows.reduce((total, row) => ({ volume: total.volume + row.volume, charged: total.charged + row.charged, expected: total.expected + row.expected }), { volume: 0, charged: 0, expected: 0 }), [rows]);
+  const accountCount = new Set(rows.map((row) => row.account)).size;
+  const effectiveRate = totals.volume ? totals.charged / totals.volume : 0;
+  const difference = totals.charged - totals.expected;
+
+  return <><section className="commission-metrics"><Metric label="Comisión real" value={format(totals.charged)} detail="Cobrado en el período filtrado" /><Metric label="Tasa efectiva" value={pct.format(effectiveRate)} detail="Fee real ÷ volumen" /><Metric label="Comisión esperada" value={format(totals.expected)} detail="Según reglas activas" /><Metric label="Diferencia cobrada" value={format(difference)} detail={difference > 0 ? 'Por encima de lo esperado' : 'Por debajo de lo esperado'} bad={difference > 0} /></section><section className="panel commissions-view"><div className="panel-head"><div><p className="eyebrow">COMISIONES POR CUENTA</p><h2>Evolución de tasas y cobros</h2><small>Los resultados respetan los filtros generales de fecha, cuenta y desvío.</small></div><div className="period-tabs" role="group" aria-label="Agrupar comisiones">{([['day', 'Día'], ['week', 'Semana'], ['month', 'Mes']] as Array<[CommissionPeriod, string]>).map(([key, label]) => <button key={key} className={period === key ? 'active' : ''} onClick={() => setPeriod(key)}>{label}</button>)}</div></div><div className="commission-context"><span>{accountCount.toLocaleString('es-AR')} cuentas</span><span>{rows.length.toLocaleString('es-AR')} períodos por cuenta</span><span>Δ tasa compara cada cuenta con su período anterior</span></div><div className="scroll"><table className="commissions-table"><thead><tr><th>Período</th><th>Cuenta</th><th>Registros</th><th>Volumen</th><th>Fee real</th><th>Tasa real</th><th>Fee esperado</th><th>Diferencia</th><th>Δ tasa</th></tr></thead><tbody>{rows.length === 0 ? <tr><td colSpan={9} className="empty">No hay datos para los filtros seleccionados.</td></tr> : rows.map((row) => <tr key={`${row.period}-${row.account}`}><td>{commissionPeriodLabel(row.period, period)}</td><td>{row.account}</td><td>{row.count.toLocaleString('es-AR')}</td><td>{format(row.volume)}</td><td>{format(row.charged)}</td><td><strong>{pct.format(row.effectiveRate)}</strong></td><td>{format(row.expected)}</td><td className={row.difference > .01 ? 'negative' : row.difference < -.01 ? 'positive' : ''}>{format(row.difference)}</td><td className={row.rateChange !== null && row.rateChange > .000001 ? 'negative' : row.rateChange !== null && row.rateChange < -.000001 ? 'positive' : ''}>{rateChangeLabel(row.rateChange)}</td></tr>)}</tbody></table></div></section></>;
 }
 
 function ConfigView({ config, setConfig, save, busy }: { config: Config; setConfig: (value: Config) => void; save: (value: Config) => void; busy: boolean }) {

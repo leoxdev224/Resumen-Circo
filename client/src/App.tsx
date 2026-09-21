@@ -1,6 +1,6 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { getAudit, getAuthStatus, getConfig, getHealth, getViewerBilling, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
-import type { AccountSummary, AuditResponse, AuthStatus, BillingReport, Config, Summary, Transfer } from './types';
+import { getAudit, getAuthStatus, getConfig, getHealth, getSyncStatus, getViewerBilling, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
+import type { AccountSummary, AuditResponse, AuthStatus, BillingReport, Config, Summary, SyncStatus, Transfer } from './types';
 
 type View = 'summary' | 'daily' | 'transactions' | 'billing' | 'commissions' | 'config';
 type Flow = { inbound: number; outbound: number };
@@ -13,6 +13,8 @@ const defaultConfig: Config = { walletRate: .0102, capRates: { IN: .03, OUT: .00
 
 function format(value: number): string { return money.format(value || 0); }
 function todayIso(): string { const date = new Date(); return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`; }
+function formatRecordDate(value?: string): string { if (!value) return 'sin registros'; const [year, month, day] = value.split('-').map(Number); return Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day) ? new Intl.DateTimeFormat('es-AR', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(Date.UTC(year, month - 1, day))) : value; }
+function nextRecordDate(value?: string): string | undefined { if (!value) return undefined; const [year, month, day] = value.split('-').map(Number); if (![year, month, day].every(Number.isFinite)) return undefined; const date = new Date(Date.UTC(year, month - 1, day + 1)); return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`; }
 function flow(transfer: Transfer): Flow { return { inbound: transfer.transferredAmount ?? (transfer.direction === 'IN' ? transfer.amount : 0), outbound: transfer.withdrawalAmount ?? (transfer.direction === 'OUT' ? transfer.amount : 0) }; }
 
 function csvRows(text: string): Record<string, string>[] {
@@ -69,14 +71,20 @@ function dailyRows(transfers: Transfer[]): Array<{ date: string; account: string
   return [...rows.values()].sort((a, b) => b.date.localeCompare(a.date) || a.account.localeCompare(b.account, 'es-AR'));
 }
 
-function commissionRows(transfers: Transfer[]): CommissionRow[] {
-  const grouped = new Map<string, Omit<CommissionRow, 'effectiveRate'>>();
+function commissionTransfers(transfers: Transfer[]): Transfer[] {
   const detailedDays = new Set(transfers.filter((transfer) => !transfer.id.startsWith('invoice:')).map((transfer) => `${(transfer.periodStart || transfer.occurredAt).slice(0, 10)}::${transfer.account || 'Sin cuenta'}`));
-  for (const transfer of transfers) {
+  return transfers.filter((transfer) => {
     const date = (transfer.periodStart || transfer.occurredAt).slice(0, 10);
     const account = transfer.account || 'Sin cuenta';
+    return !transfer.id.startsWith('invoice:') || !detailedDays.has(`${date}::${account}`);
+  });
+}
+
+function commissionRows(transfers: Transfer[]): CommissionRow[] {
+  const grouped = new Map<string, Omit<CommissionRow, 'effectiveRate'>>();
+  for (const transfer of commissionTransfers(transfers)) {
+    const account = transfer.account || 'Sin cuenta';
     const isSummary = transfer.id.startsWith('invoice:');
-    if (isSummary && detailedDays.has(`${date}::${account}`)) continue;
     const row = grouped.get(account) ?? { account, count: 0, inboundCount: 0, outboundCount: 0, summaryCount: 0, inbound: 0, outbound: 0, payInVolume: 0, payOutVolume: 0, volume: 0, walletFee: 0, platformFee: 0, payInFee: 0, payOutFee: 0, charged: 0, expected: 0, difference: 0 };
     const values = flow(transfer);
     row.count += 1;
@@ -108,9 +116,10 @@ export default function App() {
   const [query, setQuery] = useState('');
   const [onlyDeviation, setOnlyDeviation] = useState(false);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
-  const [loginEmail, setLoginEmail] = useState('adminhg@circo');
+  const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [apiReady, setApiReady] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [viewerEmail, setViewerEmail] = useState('Martin.cuentaa1@gmail.com');
@@ -124,20 +133,20 @@ export default function App() {
       if (!active) return;
       setAuth(status);
       if (!status.authenticated) return;
-      return Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured))]).then(load);
+      return Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured)), getSyncStatus().then(setSyncStatus)]).then(load);
     }).catch((error: Error) => { if (active) setNotice(error.message); });
     return () => { active = false; };
   }, [load]);
 
   async function signIn(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    try { setBusy(true); const status = await login(loginEmail, loginPassword); setAuth(status); setLoginPassword(''); await Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured))]); await load(); }
+    try { setBusy(true); const status = await login(loginEmail, loginPassword); setAuth(status); setLoginPassword(''); await Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured)), getSyncStatus().then(setSyncStatus)]); await load(); }
     catch (error) { setNotice((error as Error).message); }
     finally { setBusy(false); }
   }
 
   async function signOut(): Promise<void> {
-    try { await logout(); setAuth({ configured: Boolean(auth?.configured), authenticated: false, email: null }); setAudit({ transfers: [], summary: emptySummary }); setApiReady(false); }
+    try { await logout(); setAuth({ configured: Boolean(auth?.configured), authenticated: false, email: null }); setAudit({ transfers: [], summary: emptySummary }); setApiReady(false); setSyncStatus(null); }
     catch (error) { setNotice((error as Error).message); }
   }
 
@@ -152,13 +161,13 @@ export default function App() {
       if (!Array.isArray(transfers)) throw new Error('El JSON debe ser un arreglo o incluir transfers.');
       const result = await importTransfers(transfers);
       setNotice(`Se importaron ${result.imported} transferencias.`);
-      await load();
+      await Promise.all([load(), getSyncStatus().then(setSyncStatus)]);
     } catch (error) { setNotice((error as Error).message); }
     finally { setBusy(false); event.target.value = ''; }
   }
 
   async function sync(): Promise<void> {
-    try { setBusy(true); const result = await syncTransfers(from, to); setNotice(`Sincronización terminada: ${result.received} movimientos recibidos, ${result.inserted} nuevos.`); await load(); }
+    try { setBusy(true); const result = await syncTransfers(from, to); setNotice(`Sincronización terminada: ${result.received} movimientos recibidos, ${result.inserted} nuevos.`); await Promise.all([load(), getSyncStatus().then(setSyncStatus)]); }
     catch (error) { setNotice((error as Error).message); }
     finally { setBusy(false); }
   }
@@ -174,6 +183,7 @@ export default function App() {
       setTo(yearTo);
       setNotice(`Histórico ${year} sincronizado: ${result.received} movimientos recibidos, ${result.inserted} nuevos.`);
       setAudit(await getAudit(new URLSearchParams({ from: yearFrom, to: yearTo })));
+      setSyncStatus(await getSyncStatus());
     } catch (error) { setNotice((error as Error).message); }
     finally { setBusy(false); }
   }
@@ -208,7 +218,7 @@ export default function App() {
       <div className="header-actions"><span className="user-pill">{auth.email}</span><button className="link" onClick={() => void signOut()}>Salir</button><div className={`status ${apiReady ? 'ready' : ''}`}><i /> {apiReady ? 'API lista' : 'Modo local'}</div></div>
     </header>
     <main>
-      <section className="hero"><div><p className="eyebrow">CONTROL FINANCIERO</p><h1>Comisiones claras,<br /><em>desvíos visibles.</em></h1><p>Un resumen simple de lo entrante, lo saliente y lo cobrado de más.</p></div><div className="actions"><button className="primary" disabled={busy} onClick={() => void sync()}>Sincronizar API</button><button className="button" disabled={busy} onClick={() => void syncCurrentYear()}>Histórico {new Date().getFullYear()}</button><label className="button">Importar CSV / JSON<input hidden type="file" accept=".csv,.json" onChange={upload} /></label></div></section>
+      <section className="hero"><div><p className="eyebrow">CONTROL FINANCIERO</p><h1>Comisiones claras,<br /><em>desvíos visibles.</em></h1><p>Un resumen simple de lo entrante, lo saliente y lo cobrado de más.</p><div className="notice sync-status" aria-live="polite">{syncStatus ? syncStatus.latestRecordDate ? <><strong>Último registro descargado: {formatRecordDate(syncStatus.latestRecordDate)}.</strong><span>Para continuar sin repetir, sincronizá desde {formatRecordDate(nextRecordDate(syncStatus.latestRecordDate))}.</span></> : <strong>Todavía no hay registros descargados.</strong> : <span>Consultando la última fecha descargada…</span>}</div></div><div className="actions"><button className="primary" disabled={busy} onClick={() => void sync()}>Sincronizar API</button><button className="button" disabled={busy} onClick={() => void syncCurrentYear()}>Histórico {new Date().getFullYear()}</button><label className="button">Importar CSV / JSON<input hidden type="file" accept=".csv,.json" onChange={upload} /></label></div></section>
       <Filters from={from} to={to} query={query} onlyDeviation={onlyDeviation} setFrom={setFrom} setTo={setTo} setQuery={setQuery} setOnlyDeviation={setOnlyDeviation} apply={() => void load()} setPeriod={() => { setFrom('2026-05-15'); setTo('2026-05-21'); }} />
       {notice && <div className="notice">{notice}<button onClick={() => setNotice('')}>×</button></div>}
       {view !== 'commissions' && <Metrics summary={audit.summary} />}
@@ -276,7 +286,9 @@ function BillingView({ email, setEmail, report, load, busy }: { email: string; s
 }
 
 function CommissionsView({ transfers, from, to }: { transfers: Transfer[]; from: string; to: string }) {
-  const rows = useMemo(() => commissionRows(transfers), [transfers]);
+  const [selectedAccount, setSelectedAccount] = useState<string | null>(null);
+  const activeTransfers = useMemo(() => commissionTransfers(selectedAccount ? transfers.filter((transfer) => transfer.account === selectedAccount) : transfers), [transfers, selectedAccount]);
+  const rows = useMemo(() => commissionRows(activeTransfers), [activeTransfers]);
   const totals = useMemo(() => rows.reduce((total, row) => ({
     inbound: total.inbound + row.inbound,
     outbound: total.outbound + row.outbound,
@@ -298,7 +310,19 @@ function CommissionsView({ transfers, from, to }: { transfers: Transfer[]; from:
 
   const rangeLabel = from && to ? `${shortDate(from)} al ${shortDate(to)}` : from ? `Desde ${shortDate(from)}` : to ? `Hasta ${shortDate(to)}` : 'Todo el historial';
 
-  return <><section className="commission-metrics"><Metric label="Entradas" value={format(totals.inbound)} detail={`${totals.inboundCount.toLocaleString('es-AR')} movimientos detallados`} /><Metric label="Fee billetera" value={format(totals.walletFee)} detail={`${pct.format(feeRate(totals.walletFee, totals.inbound))} sobre entradas`} /><Metric label="Fee plataforma" value={format(totals.platformFee)} detail={`${pct.format(feeRate(totals.platformFee, totals.volume))} sobre volumen`} /><Metric label="Pay In total" value={totals.payInVolume ? format(totals.payInFee) : '—'} detail={totals.payInVolume ? `${pct.format(feeRate(totals.payInFee, totals.payInVolume))} cobrado` : 'Requiere movimientos detallados'} /><Metric label="Salidas" value={format(totals.outbound)} detail={`${totals.outboundCount.toLocaleString('es-AR')} movimientos detallados`} /><Metric label="Pay Out total" value={totals.payOutVolume ? format(totals.payOutFee) : '—'} detail={totals.payOutVolume ? `${pct.format(feeRate(totals.payOutFee, totals.payOutVolume))} cobrado` : 'Requiere movimientos detallados'} /><Metric label="Fee global" value={format(totals.charged)} detail={`${pct.format(feeRate(totals.charged, totals.volume))} sobre ${format(totals.volume)}`} /><Metric label="Diferencia" value={format(difference)} detail={`${format(totals.expected)} esperado`} bad={difference > 0} /></section><section className="panel commissions-view"><div className="panel-head"><div><p className="eyebrow">COMISIONES POR CUENTA</p><h2>Totales del rango seleccionado</h2><small>{rangeLabel}. Cada fila consolida todos los movimientos de una cuenta dentro de ese rango.</small></div></div>{totals.summaryCount > 0 && <div className="notice commission-warning">Hay {totals.summaryCount.toLocaleString('es-AR')} facturas resumidas sin desglose exacto de Pay In y Pay Out. Usá Histórico {new Date().getFullYear()} para traer los movimientos individuales; los resúmenes se omiten automáticamente cuando ya existe el detalle del mismo día y cuenta.</div>}<div className="commission-context"><span>{accountCount.toLocaleString('es-AR')} cuentas</span><span>{rows.length.toLocaleString('es-AR')} totales por cuenta</span><span>Período: {rangeLabel}</span></div><div className="scroll"><table className="commissions-table"><thead><tr><th>Cuenta</th><th>Entradas</th><th>Fee billetera</th><th>Fee plataforma</th><th>Pay In</th><th>Salidas</th><th>Pay Out</th><th>Volumen total</th><th>Fee global</th><th>Esperado</th><th>Diferencia</th></tr></thead><tbody>{rows.length === 0 ? <tr><td colSpan={11} className="empty">No hay datos para los filtros seleccionados.</td></tr> : rows.map((row) => <tr key={row.account}><td>{row.account}</td><td><AmountDetail amount={row.inbound} detail={`${row.inboundCount.toLocaleString('es-AR')} mov. IN${row.summaryCount ? ` · ${row.summaryCount} resumen` : ''}`} /></td><td><AmountDetail amount={row.walletFee} detail={pct.format(feeRate(row.walletFee, row.inbound))} /></td><td><AmountDetail amount={row.platformFee} detail={pct.format(feeRate(row.platformFee, row.volume))} /></td><td><FeeDetail amount={row.payInFee} volume={row.payInVolume} hasSummary={row.summaryCount > 0} /></td><td><AmountDetail amount={row.outbound} detail={`${row.outboundCount.toLocaleString('es-AR')} mov. OUT${row.summaryCount ? ` · ${row.summaryCount} resumen` : ''}`} /></td><td><FeeDetail amount={row.payOutFee} volume={row.payOutVolume} hasSummary={row.summaryCount > 0} /></td><td>{format(row.volume)}</td><td><AmountDetail amount={row.charged} detail={pct.format(row.effectiveRate)} /></td><td>{format(row.expected)}</td><td className={row.difference > .01 ? 'negative' : row.difference < -.01 ? 'positive' : ''}>{format(row.difference)}</td></tr>)}</tbody></table></div></section></>;
+  return <>
+    <section className="commission-metrics"><Metric label="Entradas" value={format(totals.inbound)} detail={`${totals.inboundCount.toLocaleString('es-AR')} movimientos detallados`} /><Metric label="Fee billetera" value={format(totals.walletFee)} detail={`${pct.format(feeRate(totals.walletFee, totals.inbound))} sobre entradas`} /><Metric label="Fee plataforma" value={format(totals.platformFee)} detail={`${pct.format(feeRate(totals.platformFee, totals.volume))} sobre volumen`} /><Metric label="Pay In total" value={totals.payInVolume ? format(totals.payInFee) : '—'} detail={totals.payInVolume ? `${pct.format(feeRate(totals.payInFee, totals.payInVolume))} cobrado` : 'Requiere movimientos detallados'} /><Metric label="Salidas" value={format(totals.outbound)} detail={`${totals.outboundCount.toLocaleString('es-AR')} movimientos detallados`} /><Metric label="Pay Out total" value={totals.payOutVolume ? format(totals.payOutFee) : '—'} detail={totals.payOutVolume ? `${pct.format(feeRate(totals.payOutFee, totals.payOutVolume))} cobrado` : 'Requiere movimientos detallados'} /><Metric label="Fee global" value={format(totals.charged)} detail={`${pct.format(feeRate(totals.charged, totals.volume))} sobre ${format(totals.volume)}`} /><Metric label="Diferencia" value={format(difference)} detail={`${format(totals.expected)} esperado`} bad={difference > 0} /></section>
+    <section className="panel commissions-view">
+      <div className="panel-head"><div><p className="eyebrow">{selectedAccount ? 'DETALLE DE COMISIONES' : 'COMISIONES POR CUENTA'}</p><h2>{selectedAccount || 'Totales del rango seleccionado'}</h2><small>{rangeLabel}. {selectedAccount ? 'Cada fila corresponde a un movimiento de esta cuenta.' : 'Seleccioná una cuenta para ver sus movimientos y comisiones.'}</small></div>{selectedAccount && <button className="link" onClick={() => setSelectedAccount(null)}>← Todas las cuentas</button>}</div>
+      {totals.summaryCount > 0 && <div className="notice commission-warning">Hay {totals.summaryCount.toLocaleString('es-AR')} facturas resumidas sin desglose exacto de Pay In y Pay Out. Usá Histórico {new Date().getFullYear()} para traer los movimientos individuales; los resúmenes se omiten automáticamente cuando ya existe el detalle del mismo día y cuenta.</div>}
+      <div className="commission-context"><span>{selectedAccount ? `${activeTransfers.length.toLocaleString('es-AR')} movimientos o resúmenes` : `${accountCount.toLocaleString('es-AR')} cuentas`}</span><span>Período: {rangeLabel}</span>{!selectedAccount && <span>Hacé clic en una cuenta para abrir el detalle</span>}</div>
+      <div className="scroll">{selectedAccount ? <CommissionMovementsTable transfers={activeTransfers} /> : <table className="commissions-table"><thead><tr><th>Cuenta</th><th>Entradas</th><th>Fee billetera</th><th>Fee plataforma</th><th>Pay In</th><th>Salidas</th><th>Pay Out</th><th>Volumen total</th><th>Fee global</th><th>Esperado</th><th>Diferencia</th></tr></thead><tbody>{rows.length === 0 ? <tr><td colSpan={11} className="empty">No hay datos para los filtros seleccionados.</td></tr> : rows.map((row) => <tr className="account-row" key={row.account} tabIndex={0} title={`Ver movimientos de ${row.account}`} onClick={() => setSelectedAccount(row.account)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedAccount(row.account); } }}><td><strong>{row.account}</strong></td><td><AmountDetail amount={row.inbound} detail={`${row.inboundCount.toLocaleString('es-AR')} mov. IN${row.summaryCount ? ` · ${row.summaryCount} resumen` : ''}`} /></td><td><AmountDetail amount={row.walletFee} detail={pct.format(feeRate(row.walletFee, row.inbound))} /></td><td><AmountDetail amount={row.platformFee} detail={pct.format(feeRate(row.platformFee, row.volume))} /></td><td><FeeDetail amount={row.payInFee} volume={row.payInVolume} hasSummary={row.summaryCount > 0} /></td><td><AmountDetail amount={row.outbound} detail={`${row.outboundCount.toLocaleString('es-AR')} mov. OUT${row.summaryCount ? ` · ${row.summaryCount} resumen` : ''}`} /></td><td><FeeDetail amount={row.payOutFee} volume={row.payOutVolume} hasSummary={row.summaryCount > 0} /></td><td>{format(row.volume)}</td><td><AmountDetail amount={row.charged} detail={pct.format(row.effectiveRate)} /></td><td>{format(row.expected)}</td><td className={row.difference > .01 ? 'negative' : row.difference < -.01 ? 'positive' : ''}>{format(row.difference)}</td></tr>)}</tbody></table>}</div>
+    </section>
+  </>;
+}
+
+function CommissionMovementsTable({ transfers }: { transfers: Transfer[] }) {
+  return <table className="commissions-table movement-commissions-table"><thead><tr><th>Fecha</th><th>Tipo</th><th>Entrante</th><th>Fee billetera</th><th>Fee plataforma</th><th>Pay In</th><th>Saliente</th><th>Pay Out</th><th>Fee global</th><th>Tasa real</th><th>Esperado</th><th>Diferencia</th><th>Referencia</th></tr></thead><tbody>{transfers.length === 0 ? <tr><td colSpan={13} className="empty">No hay movimientos para esta cuenta y período.</td></tr> : transfers.map((transfer) => { const values = flow(transfer); const isSummary = transfer.id.startsWith('invoice:'); const difference = transfer.globalFee - transfer.expectedGlobalFee; return <tr key={transfer.id}><td>{isSummary && transfer.periodStart ? shortDate(transfer.periodStart.slice(0, 10)) : new Date(transfer.occurredAt).toLocaleString('es-AR', { dateStyle: 'short', timeStyle: 'short' })}</td><td>{isSummary ? <mark>RESUMEN</mark> : <mark className={transfer.direction === 'OUT' ? 'out' : ''}>{transfer.direction}</mark>}</td><td>{format(values.inbound)}</td><td><AmountDetail amount={transfer.networkFee} detail={pct.format(feeRate(transfer.networkFee, transfer.amount))} /></td><td><AmountDetail amount={transfer.platformFee} detail={pct.format(feeRate(transfer.platformFee, transfer.amount))} /></td><td>{transfer.direction === 'IN' && !isSummary ? <AmountDetail amount={transfer.globalFee} detail={pct.format(feeRate(transfer.globalFee, transfer.amount))} /> : <span className="muted-value">—</span>}</td><td>{format(values.outbound)}</td><td>{transfer.direction === 'OUT' && !isSummary ? <AmountDetail amount={transfer.globalFee} detail={pct.format(feeRate(transfer.globalFee, transfer.amount))} /> : <span className="muted-value">—</span>}</td><td>{format(transfer.globalFee)}</td><td>{pct.format(feeRate(transfer.globalFee, transfer.amount))}</td><td>{format(transfer.expectedGlobalFee)}</td><td className={difference > .01 ? 'negative' : difference < -.01 ? 'positive' : ''}>{format(difference)}</td><td>{transfer.reference}</td></tr>; })}</tbody></table>;
 }
 
 function AmountDetail({ amount, detail }: { amount: number; detail: string }) {

@@ -40,6 +40,13 @@ export interface DatabaseSyncCheckpoint {
   updatedAt: string;
 }
 
+export interface DatabaseSyncState {
+  transferCount: number;
+  oldestRecordDate?: string;
+  latestRecordDate?: string;
+  syncCheckpoint?: DatabaseSyncCheckpoint;
+}
+
 export interface DatabaseMutation {
   transfers?: DatabaseTransfer[];
   config?: DatabaseConfig;
@@ -321,15 +328,23 @@ function parseSyncCheckpoint(value: unknown): DatabaseSyncCheckpoint | undefined
 }
 
 /** Small metadata queries for long-running syncs. Never load the transfer history. */
-export async function readDatabaseSyncState(): Promise<{ transferCount: number; syncCheckpoint?: DatabaseSyncCheckpoint }> {
+export async function readDatabaseSyncState(): Promise<DatabaseSyncState> {
   const database = getPool();
   await ensureSchema();
   const [configResult, countResult] = await Promise.all([
     database.query('SELECT sync_state FROM audit_config WHERE id = $1', ['default']),
-    database.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM transfers'),
+    database.query<{ count: string; oldest_record_date: string | null; latest_record_date: string | null }>(`
+      SELECT
+        COUNT(*)::text AS count,
+        MIN((occurred_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date)::text AS oldest_record_date,
+        MAX((occurred_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date)::text AS latest_record_date
+      FROM transfers
+    `),
   ]);
   return {
     transferCount: Number(countResult.rows[0]?.count ?? 0),
+    oldestRecordDate: countResult.rows[0]?.oldest_record_date ?? undefined,
+    latestRecordDate: countResult.rows[0]?.latest_record_date ?? undefined,
     syncCheckpoint: parseSyncCheckpoint(configResult.rows[0]?.sync_state),
   };
 }

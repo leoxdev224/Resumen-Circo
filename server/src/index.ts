@@ -3,7 +3,7 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import express, { type Request, type Response } from 'express';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDatabaseConfigured, readDatabaseAuditSummary, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, readDatabaseViewerBilling, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint } from './db.js';
+import { isDatabaseConfigured, readDatabaseAuditSummary, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, readDatabaseViewerBilling, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint, type DatabaseSyncState } from './db.js';
 import { LocalAuditStore } from './local-store.js';
 import { syncHgTransactionPages } from './hg.js';
 import { viewerAccounts } from './viewer-accounts.js';
@@ -56,10 +56,16 @@ async function readStore(): Promise<Store> {
   return readDatabaseStore(emptyStore.config);
 }
 
-async function readSyncState(): Promise<{ transferCount: number; syncCheckpoint?: DatabaseSyncCheckpoint }> {
+async function readSyncState(): Promise<DatabaseSyncState> {
   if (!isDatabaseConfigured()) {
     const store = await localStore.read();
-    return { transferCount: store.transfers.length, syncCheckpoint: store.syncCheckpoint };
+    const dates = store.transfers.map((transfer) => transfer.occurredAt.slice(0, 10)).filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort();
+    return {
+      transferCount: store.transfers.length,
+      oldestRecordDate: dates[0],
+      latestRecordDate: dates.at(-1),
+      syncCheckpoint: store.syncCheckpoint,
+    };
   }
   await prepareDatabase();
   return readDatabaseSyncState();
@@ -219,6 +225,10 @@ app.post('/api/auth/login', (req, res) => { const email = String(req.body?.email
 app.post('/api/auth/logout', (req, res) => { const token = cookieValue(req, sessionCookie); if (token) sessions.delete(token); res.clearCookie(sessionCookie, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/' }); res.json({ configured: Boolean(adminPasswordHash), authenticated: false, email: null }); });
 app.get('/api/health', requireAuth, (_req, res) => res.json({ apiConfigured: Boolean(process.env.HG_TOKEN || process.env.HG_API_TOKEN), databaseConfigured: isDatabaseConfigured(), provider: 'hg-trpc', baseUrl: (process.env.HG_API_BASE_URL ?? 'https://api.hg.cash/trpc/').replace(/\/+$/, '') }));
 app.get('/api/config', requireAuth, async (_req, res) => res.json(await readConfig()));
+app.get('/api/sync/status', requireAuth, async (_req, res) => {
+  const state = await readSyncState();
+  res.json({ transferCount: state.transferCount, oldestRecordDate: state.oldestRecordDate, latestRecordDate: state.latestRecordDate, syncing: Boolean(state.syncCheckpoint) });
+});
 app.put('/api/config', requireAuth, async (req, res) => { const current=await readConfig(), update=req.body as Partial<AuditConfig>; const config={...current,...update,walletRate:update.walletRate ?? current.walletRate,capRates:{...current.capRates,...update.capRates},contractedRates:{...current.contractedRates,...update.contractedRates},accountRates:update.accountRates ?? current.accountRates}; await mutateStore({ config }); res.json(config); });
 app.get('/api/audit', requireAuth, async (req, res) => { const config=await readConfig(); const query={ from: String(req.query.from ?? ''), to: String(req.query.to ?? ''), query: String(req.query.q ?? ''), onlyDeviation: req.query.onlyDeviation === '1', capRates: config.capRates }; if (isDatabaseConfigured()) { const [records, summary] = await Promise.all([readDatabaseTransfers(query), readDatabaseAuditSummary(query)]); res.json({ transfers: records.map((item) => audit(item, config)), summary }); return; } const store=await readStore(); const transfers=filterAudits(store,req.query); res.json({transfers,summary:summary(transfers)}); });
 app.get('/api/billing/viewer', requireAuth, async (req, res) => {

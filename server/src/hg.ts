@@ -369,7 +369,7 @@ export class HgClient {
       const nextCursor = text(payload.nextCursor);
       const complete = reachedStart || !nextCursor || nextCursor === cursor || batch.length === 0;
       await onPage(matching, { page, nextCursor: complete ? undefined : nextCursor, complete });
-      if (complete) break;
+      if (complete) return received;
       cursor = nextCursor;
     }
     throw new Error(`HG Cash superó el límite de ${MAX_TRANSACTION_PAGES.toLocaleString('es-AR')} páginas. Se detuvo para evitar un bucle; el cursor quedó guardado.`);

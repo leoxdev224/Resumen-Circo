@@ -7,5 +7,3 @@ export interface AccountSummary { account:string; count:number; inbound:number; 
 export interface Summary { count:number; inbound:number; outbound:number; net:number; charged:number; expected:number; deviation:number; accountCount:number; clientCount:number; accounts:AccountSummary[]; }
 export interface AuditResponse { transfers:Transfer[]; summary:Summary; }
 export interface SyncStatus { transferCount: number; oldestRecordDate?: string; latestRecordDate?: string; syncing: boolean; }
-export interface BillingDay { date:string; amount:number; walletFee:number; platformFee:number; globalFee:number; count:number; }
-export interface BillingReport { email:string; from:string; to:string; accountCount:number; days:BillingDay[]; }

@@ -3,10 +3,9 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import express, { type Request, type Response } from 'express';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDatabaseConfigured, readDatabaseAuditSummary, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, readDatabaseViewerBilling, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint, type DatabaseSyncState } from './db.js';
+import { isDatabaseConfigured, readDatabaseAuditSummary, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint, type DatabaseSyncState } from './db.js';
 import { LocalAuditStore } from './local-store.js';
 import { syncHgTransactionPages } from './hg.js';
-import { viewerAccounts } from './viewer-accounts.js';
 
 type Direction = 'IN' | 'OUT';
 type FeeType = 'TRANSACTION' | 'OUTBOUND' | 'C2C_INTERCOMPANY';
@@ -231,16 +230,6 @@ app.get('/api/sync/status', requireAuth, async (_req, res) => {
 });
 app.put('/api/config', requireAuth, async (req, res) => { const current=await readConfig(), update=req.body as Partial<AuditConfig>; const config={...current,...update,walletRate:update.walletRate ?? current.walletRate,capRates:{...current.capRates,...update.capRates},contractedRates:{...current.contractedRates,...update.contractedRates},accountRates:update.accountRates ?? current.accountRates}; await mutateStore({ config }); res.json(config); });
 app.get('/api/audit', requireAuth, async (req, res) => { const config=await readConfig(); const query={ from: String(req.query.from ?? ''), to: String(req.query.to ?? ''), query: String(req.query.q ?? ''), onlyDeviation: req.query.onlyDeviation === '1', capRates: config.capRates }; if (isDatabaseConfigured()) { const [records, summary] = await Promise.all([readDatabaseTransfers(query), readDatabaseAuditSummary(query)]); res.json({ transfers: records.map((item) => audit(item, config)), summary }); return; } const store=await readStore(); const transfers=filterAudits(store,req.query); res.json({transfers,summary:summary(transfers)}); });
-app.get('/api/billing/viewer', requireAuth, async (req, res) => {
-  if (!isDatabaseConfigured()) return res.status(503).json({ error: 'El informe por visualizador requiere PostgreSQL.' });
-  const email = String(req.query.email ?? '').trim().toLowerCase();
-  const from = String(req.query.from ?? '2026-05-15');
-  const to = String(req.query.to ?? '2026-09-30');
-  if (!email || !email.includes('@')) return res.status(400).json({ error: 'Ingresá un correo de visualizador válido.' });
-  const accounts = viewerAccounts[email];
-  if (!accounts) return res.status(404).json({ error: 'No hay una lista de cuentas configurada para ese visualizador.' });
-  res.json({ email, from, to, accountCount: accounts.length, days: await readDatabaseViewerBilling(accounts, from, to) });
-});
 app.post('/api/transfers/import', requireAuth, async (req, res) => { const list=(req.body as {transfers?:unknown}).transfers; if(!Array.isArray(list))return res.status(400).json({error:'Esperaba un arreglo transfers.'}); await mutateStore({ transfers: records(list).map(normalize) }); res.status(201).json({imported:list.length,total:(await readSyncState()).transferCount}); });
 app.post('/api/sync', requireAuth, async (req, res, next) => {
   if (syncRunning) return res.status(409).json({ error: 'Ya hay una sincronización en curso. Esperá a que termine; cada página se guarda automáticamente.' });

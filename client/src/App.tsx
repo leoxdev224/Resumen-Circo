@@ -1,8 +1,8 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { getAudit, getAuthStatus, getConfig, getHealth, getSyncStatus, getViewerBilling, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
-import type { AccountSummary, AuditResponse, AuthStatus, BillingReport, Config, Summary, SyncStatus, Transfer } from './types';
+import { getAudit, getAuthStatus, getConfig, getHealth, getSyncStatus, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
+import type { AccountSummary, AuditResponse, AuthStatus, Config, Summary, SyncStatus, Transfer } from './types';
 
-type View = 'summary' | 'daily' | 'transactions' | 'billing' | 'commissions' | 'config';
+type View = 'summary' | 'daily' | 'transactions' | 'commissions' | 'config';
 type Flow = { inbound: number; outbound: number };
 type CommissionRow = { account: string; count: number; inboundCount: number; outboundCount: number; summaryCount: number; inbound: number; outbound: number; payInVolume: number; payOutVolume: number; volume: number; walletFee: number; platformFee: number; payInFee: number; payOutFee: number; charged: number; expected: number; difference: number; effectiveRate: number };
 
@@ -14,7 +14,6 @@ const defaultConfig: Config = { walletRate: .0102, capRates: { IN: .03, OUT: .00
 function format(value: number): string { return money.format(value || 0); }
 function todayIso(): string { const date = new Date(); return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`; }
 function formatRecordDate(value?: string): string { if (!value) return 'sin registros'; const [year, month, day] = value.split('-').map(Number); return Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day) ? new Intl.DateTimeFormat('es-AR', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(Date.UTC(year, month - 1, day))) : value; }
-function nextRecordDate(value?: string): string | undefined { if (!value) return undefined; const [year, month, day] = value.split('-').map(Number); if (![year, month, day].every(Number.isFinite)) return undefined; const date = new Date(Date.UTC(year, month - 1, day + 1)); return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`; }
 function flow(transfer: Transfer): Flow { return { inbound: transfer.transferredAmount ?? (transfer.direction === 'IN' ? transfer.amount : 0), outbound: transfer.withdrawalAmount ?? (transfer.direction === 'OUT' ? transfer.amount : 0) }; }
 
 function csvRows(text: string): Record<string, string>[] {
@@ -122,8 +121,6 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
-  const [viewerEmail, setViewerEmail] = useState('Martin.cuentaa1@gmail.com');
-  const [billing, setBilling] = useState<BillingReport | null>(null);
   const params = useMemo(() => { const value = new URLSearchParams(); if (from) value.set('from', from); if (to) value.set('to', to); if (query) value.set('q', query); if (onlyDeviation) value.set('onlyDeviation', '1'); return value; }, [from, to, query, onlyDeviation]);
   const load = useCallback(async () => { try { setAudit(await getAudit(params)); } catch (error) { setNotice((error as Error).message); } }, [params]);
 
@@ -167,29 +164,20 @@ export default function App() {
   }
 
   async function sync(): Promise<void> {
-    try { setBusy(true); const result = await syncTransfers(from, to); setNotice(`Sincronización terminada: ${result.received} movimientos recibidos, ${result.inserted} nuevos.`); await Promise.all([load(), getSyncStatus().then(setSyncStatus)]); }
-    catch (error) { setNotice((error as Error).message); }
-    finally { setBusy(false); }
-  }
-
-  async function syncCurrentYear(): Promise<void> {
-    const year = new Date().getFullYear();
-    const yearFrom = `${year}-01-01`;
-    const yearTo = `${year}-12-31`;
+    const syncFrom = syncStatus?.latestRecordDate ?? todayIso();
+    const syncTo = todayIso();
+    if (syncFrom > syncTo) { setNotice('La última fecha descargada es posterior a hoy; no hay registros pendientes para sincronizar.'); return; }
     try {
       setBusy(true);
-      const result = await syncTransfers(yearFrom, yearTo);
-      setFrom(yearFrom);
-      setTo(yearTo);
-      setNotice(`Histórico ${year} sincronizado: ${result.received} movimientos recibidos, ${result.inserted} nuevos.`);
-      setAudit(await getAudit(new URLSearchParams({ from: yearFrom, to: yearTo })));
-      setSyncStatus(await getSyncStatus());
-    } catch (error) { setNotice((error as Error).message); }
-    finally { setBusy(false); }
-  }
-
-  async function loadBilling(): Promise<void> {
-    try { setBusy(true); setBilling(await getViewerBilling(viewerEmail)); setNotice('Facturación por período actualizada.'); }
+      const result = await syncTransfers(syncFrom, syncTo);
+      const nextParams = new URLSearchParams({ from: syncFrom, to: syncTo });
+      setFrom(syncFrom);
+      setTo(syncTo);
+      setNotice(`Sincronización del ${formatRecordDate(syncFrom)} al ${formatRecordDate(syncTo)}: ${result.received} movimientos recibidos, ${result.inserted} nuevos.`);
+      const [nextAudit, nextStatus] = await Promise.all([getAudit(nextParams), getSyncStatus()]);
+      setAudit(nextAudit);
+      setSyncStatus(nextStatus);
+    }
     catch (error) { setNotice((error as Error).message); }
     finally { setBusy(false); }
   }
@@ -214,18 +202,17 @@ export default function App() {
   return <>
     <header>
       <div className="brand"><b>C</b>circo<span>/audit</span></div>
-      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['billing', 'Facturación'], ['commissions', 'Comisiones'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => { setView(key); if (key === 'billing' && !billing) void loadBilling(); }}>{label}</button>)}</nav>
+      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['commissions', 'Comisiones'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>{label}</button>)}</nav>
       <div className="header-actions"><span className="user-pill">{auth.email}</span><button className="link" onClick={() => void signOut()}>Salir</button><div className={`status ${apiReady ? 'ready' : ''}`}><i /> {apiReady ? 'API lista' : 'Modo local'}</div></div>
     </header>
     <main>
-      <section className="hero"><div><p className="eyebrow">CONTROL FINANCIERO</p><h1>Comisiones claras,<br /><em>desvíos visibles.</em></h1><p>Un resumen simple de lo entrante, lo saliente y lo cobrado de más.</p><div className="notice sync-status" aria-live="polite">{syncStatus ? syncStatus.latestRecordDate ? <><strong>Último registro descargado: {formatRecordDate(syncStatus.latestRecordDate)}.</strong><span>Para continuar sin repetir, sincronizá desde {formatRecordDate(nextRecordDate(syncStatus.latestRecordDate))}.</span></> : <strong>Todavía no hay registros descargados.</strong> : <span>Consultando la última fecha descargada…</span>}</div></div><div className="actions"><button className="primary" disabled={busy} onClick={() => void sync()}>Sincronizar API</button><button className="button" disabled={busy} onClick={() => void syncCurrentYear()}>Histórico {new Date().getFullYear()}</button><label className="button">Importar CSV / JSON<input hidden type="file" accept=".csv,.json" onChange={upload} /></label></div></section>
-      <Filters from={from} to={to} query={query} onlyDeviation={onlyDeviation} setFrom={setFrom} setTo={setTo} setQuery={setQuery} setOnlyDeviation={setOnlyDeviation} apply={() => void load()} setPeriod={() => { setFrom('2026-05-15'); setTo('2026-05-21'); }} />
+      <section className="hero"><div><p className="eyebrow">CONTROL FINANCIERO</p><h1>Comisiones claras,<br /><em>desvíos visibles.</em></h1><p>Un resumen simple de lo entrante, lo saliente y lo cobrado de más.</p><div className="notice sync-status" aria-live="polite">{syncStatus ? syncStatus.latestRecordDate ? <><strong>Último registro descargado: {formatRecordDate(syncStatus.latestRecordDate)}.</strong><span>Al sincronizar, se revisará desde esa fecha hasta hoy, inclusive.</span></> : <strong>Todavía no hay registros descargados; se consultarán los movimientos de hoy.</strong> : <span>Consultando la última fecha descargada…</span>}</div></div><div className="actions"><button className="primary" disabled={busy || !syncStatus} onClick={() => void sync()}>Sincronizar API</button><label className="button">Importar CSV / JSON<input hidden type="file" accept=".csv,.json" onChange={upload} /></label></div></section>
+      <Filters from={from} to={to} query={query} onlyDeviation={onlyDeviation} setFrom={setFrom} setTo={setTo} setQuery={setQuery} setOnlyDeviation={setOnlyDeviation} apply={() => void load()} />
       {notice && <div className="notice">{notice}<button onClick={() => setNotice('')}>×</button></div>}
       {view !== 'commissions' && <Metrics summary={audit.summary} />}
       {view === 'summary' && <SummaryView summary={audit.summary} onExport={() => exportCsv(audit.transfers)} onConfig={() => setView('config')} onAccountSelect={selectAccount} config={config} />}
       {view === 'daily' && <DailyView rows={rows} />}
       {view === 'transactions' && <TransactionsView transfers={audit.transfers} onExport={() => exportCsv(audit.transfers)} />}
-      {view === 'billing' && <BillingView email={viewerEmail} setEmail={setViewerEmail} report={billing} load={() => void loadBilling()} busy={busy} />}
       {view === 'commissions' && <CommissionsView transfers={audit.transfers} from={from} to={to} />}
       {view === 'config' && <ConfigView config={config} setConfig={setConfig} save={(nextConfig) => void updateRules(nextConfig)} busy={busy} />}
     </main>
@@ -240,8 +227,8 @@ function SessionError({ message, retry }: { message: string; retry: () => void }
   return <main className="login-shell"><div className="login-card"><p className="eyebrow">CIRCO / AUDIT</p><h1>No se pudo conectar</h1><p>{message}</p><button className="primary" onClick={retry}>Reintentar</button></div></main>;
 }
 
-function Filters({ from, to, query, onlyDeviation, setFrom, setTo, setQuery, setOnlyDeviation, apply, setPeriod }: { from: string; to: string; query: string; onlyDeviation: boolean; setFrom: (value: string) => void; setTo: (value: string) => void; setQuery: (value: string) => void; setOnlyDeviation: (value: boolean) => void; apply: () => void; setPeriod: () => void }) {
-  return <section className="filters"><label>Desde<input value={from} onChange={(event) => setFrom(event.target.value)} type="date" /></label><label>Hasta<input value={to} onChange={(event) => setTo(event.target.value)} type="date" /></label><label className="search">Buscar<input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && apply()} placeholder="Cuenta, COELSA o ID" /></label><label className="check"><input checked={onlyDeviation} onChange={(event) => setOnlyDeviation(event.target.checked)} type="checkbox" /> Solo con desvío</label><button className="link" onClick={apply}>Aplicar</button><button className="link period" onClick={setPeriod}>15–21 mayo</button></section>;
+function Filters({ from, to, query, onlyDeviation, setFrom, setTo, setQuery, setOnlyDeviation, apply }: { from: string; to: string; query: string; onlyDeviation: boolean; setFrom: (value: string) => void; setTo: (value: string) => void; setQuery: (value: string) => void; setOnlyDeviation: (value: boolean) => void; apply: () => void }) {
+  return <section className="filters"><label>Desde<input value={from} onChange={(event) => setFrom(event.target.value)} type="date" /></label><label>Hasta<input value={to} onChange={(event) => setTo(event.target.value)} type="date" /></label><label className="search">Buscar<input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && apply()} placeholder="Cuenta, COELSA o ID" /></label><label className="check"><input checked={onlyDeviation} onChange={(event) => setOnlyDeviation(event.target.checked)} type="checkbox" /> Solo con desvío</label><button className="link" onClick={apply}>Aplicar</button></section>;
 }
 
 function Metrics({ summary }: { summary: Summary }) {
@@ -264,26 +251,7 @@ function TransactionsView({ transfers, onExport }: { transfers: Transfer[]; onEx
   return <section className="panel"><div className="panel-head"><div><p className="eyebrow">DETALLE</p><h2>Registros auditados</h2></div><div className="actions"><small>{transfers.length.toLocaleString('es-AR')} registros</small><button className="link" onClick={onExport}>Exportar CSV</button></div></div><div className="scroll"><table><thead><tr><th>Fecha</th><th>Cuenta</th><th>Entrante</th><th>Saliente</th><th>Total</th><th>Plataforma</th><th>COELSA</th><th>Global</th><th>Esperado</th><th>Desvío</th><th>Referencia</th></tr></thead><tbody>{transfers.length === 0 ? <tr><td colSpan={11} className="empty">No hay movimientos para estos filtros.</td></tr> : transfers.map((transfer) => { const values = flow(transfer); return <tr key={transfer.id}><td>{new Date(transfer.occurredAt).toLocaleString('es-AR', { dateStyle: 'short', timeStyle: 'short' })}</td><td>{transfer.account}</td><td>{format(values.inbound)}</td><td>{format(values.outbound)}</td><td>{format(transfer.amount)}</td><td>{format(transfer.platformFee)}</td><td>{format(transfer.networkFee)}</td><td>{format(transfer.globalFee)}</td><td>{format(transfer.expectedGlobalFee)}</td><td className={transfer.deviation < -.01 ? 'negative' : transfer.deviation > .01 ? 'positive' : ''}>{format(transfer.deviation)}</td><td>{transfer.reference}</td></tr>; })}</tbody></table></div></section>;
 }
 
-const billingPeriods = [
-  ['2026-05-15', '2026-05-21'], ['2026-05-22', '2026-05-28'], ['2026-05-29', '2026-06-04'],
-  ['2026-06-05', '2026-06-11'], ['2026-06-12', '2026-06-18'], ['2026-06-19', '2026-06-25'],
-  ['2026-06-26', '2026-07-02'], ['2026-07-03', '2026-07-09'], ['2026-07-10', '2026-07-17'],
-  ['2026-07-18', '2026-07-24'], ['2026-07-25', '2026-07-31'], ['2026-08-01', '2026-08-07'],
-  ['2026-08-08', '2026-08-14'], ['2026-08-15', '2026-08-21'], ['2026-08-22', '2026-08-28'],
-  ['2026-08-29', '2026-09-04'], ['2026-09-05', '2026-09-11'], ['2026-09-12', '2026-09-18'],
-  ['2026-09-19', '2026-09-25'], ['2026-09-26', '2026-09-30'],
-] as const;
-
 function shortDate(value: string): string { const [year, month, day] = value.split('-'); return `${day}/${month}/${year}`; }
-
-function BillingView({ email, setEmail, report, load, busy }: { email: string; setEmail: (value: string) => void; report: BillingReport | null; load: () => void; busy: boolean }) {
-  const totals = new Map<string, { amount: number; walletFee: number; platformFee: number; globalFee: number; count: number }>();
-  for (const [from, to] of billingPeriods) {
-    const days = report?.days.filter((day) => day.date >= from && day.date <= to) ?? [];
-    totals.set(`${from}:${to}`, days.reduce((total, day) => ({ amount: total.amount + day.amount, walletFee: total.walletFee + day.walletFee, platformFee: total.platformFee + day.platformFee, globalFee: total.globalFee + day.globalFee, count: total.count + day.count }), { amount: 0, walletFee: 0, platformFee: 0, globalFee: 0, count: 0 }));
-  }
-  return <section className="panel"><div className="panel-head"><div><p className="eyebrow">FACTURACIÓN MOVIDA</p><h2>Control por período y visualizador</h2></div></div><div className="filters"><label className="search">Visualizador<input value={email} onChange={(event) => setEmail(event.target.value)} placeholder="correo@ejemplo.com" /></label><button className="primary" disabled={busy} onClick={load}>{busy ? 'Calculando…' : 'Calcular períodos'}</button></div><p>{report ? `${report.accountCount} cuentas configuradas. ` : ''}Incluye únicamente movimientos entrantes de las cajas visibles para este visualizador.</p><div className="scroll"><table><thead><tr><th>Período</th><th>Ingresos</th><th>Fee billetera / COELSA</th><th>Fee plataforma</th><th>Fee global</th><th>Transacciones</th></tr></thead><tbody>{billingPeriods.map(([from, to]) => { const total = totals.get(`${from}:${to}`)!; return <tr key={from}><td>{shortDate(from)} al {shortDate(to)}</td><td><strong>{report ? format(total.amount) : '—'}</strong></td><td>{report ? format(total.walletFee) : '—'}</td><td>{report ? format(total.platformFee) : '—'}</td><td>{report ? format(total.globalFee) : '—'}</td><td>{report ? total.count.toLocaleString('es-AR') : '—'}</td></tr>; })}</tbody></table></div></section>;
-}
 
 function CommissionsView({ transfers, from, to }: { transfers: Transfer[]; from: string; to: string }) {
   const [selectedAccount, setSelectedAccount] = useState<string | null>(null);
@@ -314,7 +282,7 @@ function CommissionsView({ transfers, from, to }: { transfers: Transfer[]; from:
     <section className="commission-metrics"><Metric label="Entradas" value={format(totals.inbound)} detail={`${totals.inboundCount.toLocaleString('es-AR')} movimientos detallados`} /><Metric label="Fee billetera" value={format(totals.walletFee)} detail={`${pct.format(feeRate(totals.walletFee, totals.inbound))} sobre entradas`} /><Metric label="Fee plataforma" value={format(totals.platformFee)} detail={`${pct.format(feeRate(totals.platformFee, totals.volume))} sobre volumen`} /><Metric label="Pay In total" value={totals.payInVolume ? format(totals.payInFee) : '—'} detail={totals.payInVolume ? `${pct.format(feeRate(totals.payInFee, totals.payInVolume))} cobrado` : 'Requiere movimientos detallados'} /><Metric label="Salidas" value={format(totals.outbound)} detail={`${totals.outboundCount.toLocaleString('es-AR')} movimientos detallados`} /><Metric label="Pay Out total" value={totals.payOutVolume ? format(totals.payOutFee) : '—'} detail={totals.payOutVolume ? `${pct.format(feeRate(totals.payOutFee, totals.payOutVolume))} cobrado` : 'Requiere movimientos detallados'} /><Metric label="Fee global" value={format(totals.charged)} detail={`${pct.format(feeRate(totals.charged, totals.volume))} sobre ${format(totals.volume)}`} /><Metric label="Diferencia" value={format(difference)} detail={`${format(totals.expected)} esperado`} bad={difference > 0} /></section>
     <section className="panel commissions-view">
       <div className="panel-head"><div><p className="eyebrow">{selectedAccount ? 'DETALLE DE COMISIONES' : 'COMISIONES POR CUENTA'}</p><h2>{selectedAccount || 'Totales del rango seleccionado'}</h2><small>{rangeLabel}. {selectedAccount ? 'Cada fila corresponde a un movimiento de esta cuenta.' : 'Seleccioná una cuenta para ver sus movimientos y comisiones.'}</small></div>{selectedAccount && <button className="link" onClick={() => setSelectedAccount(null)}>← Todas las cuentas</button>}</div>
-      {totals.summaryCount > 0 && <div className="notice commission-warning">Hay {totals.summaryCount.toLocaleString('es-AR')} facturas resumidas sin desglose exacto de Pay In y Pay Out. Usá Histórico {new Date().getFullYear()} para traer los movimientos individuales; los resúmenes se omiten automáticamente cuando ya existe el detalle del mismo día y cuenta.</div>}
+      {totals.summaryCount > 0 && <div className="notice commission-warning">Hay {totals.summaryCount.toLocaleString('es-AR')} facturas resumidas sin desglose exacto de Pay In y Pay Out. Usá Sincronizar API para traer los movimientos individuales; los resúmenes se omiten automáticamente cuando ya existe el detalle del mismo día y cuenta.</div>}
       <div className="commission-context"><span>{selectedAccount ? `${activeTransfers.length.toLocaleString('es-AR')} movimientos o resúmenes` : `${accountCount.toLocaleString('es-AR')} cuentas`}</span><span>Período: {rangeLabel}</span>{!selectedAccount && <span>Hacé clic en una cuenta para abrir el detalle</span>}</div>
       <div className="scroll">{selectedAccount ? <CommissionMovementsTable transfers={activeTransfers} /> : <table className="commissions-table"><thead><tr><th>Cuenta</th><th>Entradas</th><th>Fee billetera</th><th>Fee plataforma</th><th>Pay In</th><th>Salidas</th><th>Pay Out</th><th>Volumen total</th><th>Fee global</th><th>Esperado</th><th>Diferencia</th></tr></thead><tbody>{rows.length === 0 ? <tr><td colSpan={11} className="empty">No hay datos para los filtros seleccionados.</td></tr> : rows.map((row) => <tr className="account-row" key={row.account} tabIndex={0} title={`Ver movimientos de ${row.account}`} onClick={() => setSelectedAccount(row.account)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedAccount(row.account); } }}><td><strong>{row.account}</strong></td><td><AmountDetail amount={row.inbound} detail={`${row.inboundCount.toLocaleString('es-AR')} mov. IN${row.summaryCount ? ` · ${row.summaryCount} resumen` : ''}`} /></td><td><AmountDetail amount={row.walletFee} detail={pct.format(feeRate(row.walletFee, row.inbound))} /></td><td><AmountDetail amount={row.platformFee} detail={pct.format(feeRate(row.platformFee, row.volume))} /></td><td><FeeDetail amount={row.payInFee} volume={row.payInVolume} hasSummary={row.summaryCount > 0} /></td><td><AmountDetail amount={row.outbound} detail={`${row.outboundCount.toLocaleString('es-AR')} mov. OUT${row.summaryCount ? ` · ${row.summaryCount} resumen` : ''}`} /></td><td><FeeDetail amount={row.payOutFee} volume={row.payOutVolume} hasSummary={row.summaryCount > 0} /></td><td>{format(row.volume)}</td><td><AmountDetail amount={row.charged} detail={pct.format(row.effectiveRate)} /></td><td>{format(row.expected)}</td><td className={row.difference > .01 ? 'negative' : row.difference < -.01 ? 'positive' : ''}>{format(row.difference)}</td></tr>)}</tbody></table>}</div>
     </section>

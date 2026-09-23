@@ -3,7 +3,7 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import express, { type Request, type Response } from 'express';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDatabaseConfigured, readDatabaseAuditSummary, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint, type DatabaseSyncState } from './db.js';
+import { isDatabaseConfigured, readDatabaseAuditSummary, readDatabaseBootstrapState, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint, type DatabaseSyncState } from './db.js';
 import { LocalAuditStore } from './local-store.js';
 import { syncHgTransactionPages } from './hg.js';
 
@@ -39,8 +39,8 @@ let syncRunning = false;
 async function prepareDatabase(): Promise<void> {
   if (!databaseReady) {
     databaseReady = (async () => {
-      const stored = await readDatabaseSyncState();
-      if (stored.transferCount === 0 && !stored.syncCheckpoint) {
+      const stored = await readDatabaseBootstrapState();
+      if (!stored.hasTransfers && !stored.syncCheckpoint) {
         const legacy = await localStore.read();
         if (legacy.transfers.length > 0 || legacy.syncCheckpoint) await writeDatabaseStore(legacy);
       }
@@ -60,8 +60,7 @@ async function readSyncState(): Promise<DatabaseSyncState> {
     const store = await localStore.read();
     const dates = store.transfers.map((transfer) => transfer.occurredAt.slice(0, 10)).filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort();
     return {
-      transferCount: store.transfers.length,
-      oldestRecordDate: dates[0],
+      hasTransfers: store.transfers.length > 0,
       latestRecordDate: dates.at(-1),
       syncCheckpoint: store.syncCheckpoint,
     };
@@ -226,11 +225,11 @@ app.get('/api/health', requireAuth, (_req, res) => res.json({ apiConfigured: Boo
 app.get('/api/config', requireAuth, async (_req, res) => res.json(await readConfig()));
 app.get('/api/sync/status', requireAuth, async (_req, res) => {
   const state = await readSyncState();
-  res.json({ transferCount: state.transferCount, oldestRecordDate: state.oldestRecordDate, latestRecordDate: state.latestRecordDate, syncing: Boolean(state.syncCheckpoint) });
+  res.json({ latestRecordDate: state.latestRecordDate, syncing: Boolean(state.syncCheckpoint) });
 });
 app.put('/api/config', requireAuth, async (req, res) => { const current=await readConfig(), update=req.body as Partial<AuditConfig>; const config={...current,...update,walletRate:update.walletRate ?? current.walletRate,capRates:{...current.capRates,...update.capRates},contractedRates:{...current.contractedRates,...update.contractedRates},accountRates:update.accountRates ?? current.accountRates}; await mutateStore({ config }); res.json(config); });
 app.get('/api/audit', requireAuth, async (req, res) => { const config=await readConfig(); const query={ from: String(req.query.from ?? ''), to: String(req.query.to ?? ''), query: String(req.query.q ?? ''), onlyDeviation: req.query.onlyDeviation === '1', capRates: config.capRates }; if (isDatabaseConfigured()) { const [records, summary] = await Promise.all([readDatabaseTransfers(query), readDatabaseAuditSummary(query)]); res.json({ transfers: records.map((item) => audit(item, config)), summary }); return; } const store=await readStore(); const transfers=filterAudits(store,req.query); res.json({transfers,summary:summary(transfers)}); });
-app.post('/api/transfers/import', requireAuth, async (req, res) => { const list=(req.body as {transfers?:unknown}).transfers; if(!Array.isArray(list))return res.status(400).json({error:'Esperaba un arreglo transfers.'}); await mutateStore({ transfers: records(list).map(normalize) }); res.status(201).json({imported:list.length,total:(await readSyncState()).transferCount}); });
+app.post('/api/transfers/import', requireAuth, async (req, res) => { const list=(req.body as {transfers?:unknown}).transfers; if(!Array.isArray(list))return res.status(400).json({error:'Esperaba un arreglo transfers.'}); await mutateStore({ transfers: records(list).map(normalize) }); res.status(201).json({imported:list.length}); });
 app.post('/api/sync', requireAuth, async (req, res, next) => {
   if (syncRunning) return res.status(409).json({ error: 'Ya hay una sincronización en curso. Esperá a que termine; cada página se guarda automáticamente.' });
   syncRunning = true;
@@ -254,7 +253,7 @@ app.post('/api/sync', requireAuth, async (req, res, next) => {
       lastPage = progress.page;
       console.info(`[HG sync] Página ${progress.page} guardada: ${incoming.length} movimientos del rango (${Math.round(performance.now() - started)} ms).`);
     });
-    res.json({ received, inserted, total: (await readSyncState()).transferCount, pages: lastPage, resumed: Boolean(checkpoint) });
+    res.json({ received, inserted, pages: lastPage, resumed: Boolean(checkpoint) });
   } catch (error) { next(error); }
   finally { syncRunning = false; }
 });

@@ -41,8 +41,7 @@ export interface DatabaseSyncCheckpoint {
 }
 
 export interface DatabaseSyncState {
-  transferCount: number;
-  oldestRecordDate?: string;
+  hasTransfers: boolean;
   latestRecordDate?: string;
   syncCheckpoint?: DatabaseSyncCheckpoint;
 }
@@ -327,25 +326,36 @@ function parseSyncCheckpoint(value: unknown): DatabaseSyncCheckpoint | undefined
     : undefined;
 }
 
-/** Small metadata queries for long-running syncs. Never load the transfer history. */
+/** Minimal bootstrap state. This deliberately avoids scanning the transfer ledger. */
+export async function readDatabaseBootstrapState(): Promise<Pick<DatabaseSyncState, 'hasTransfers' | 'syncCheckpoint'>> {
+  const database = getPool();
+  await ensureSchema();
+  const [configResult, presenceResult] = await Promise.all([
+    database.query('SELECT sync_state FROM audit_config WHERE id = $1', ['default']),
+    database.query<{ has_transfers: boolean }>('SELECT EXISTS (SELECT 1 FROM transfers LIMIT 1) AS has_transfers'),
+  ]);
+  return {
+    hasTransfers: Boolean(presenceResult.rows[0]?.has_transfers),
+    syncCheckpoint: parseSyncCheckpoint(configResult.rows[0]?.sync_state),
+  };
+}
+
+/** Sync metadata uses the occurred_at index and never aggregates the complete ledger. */
 export async function readDatabaseSyncState(): Promise<DatabaseSyncState> {
   const database = getPool();
   await ensureSchema();
-  const [configResult, countResult] = await Promise.all([
-    database.query('SELECT sync_state FROM audit_config WHERE id = $1', ['default']),
-    database.query<{ count: string; oldest_record_date: string | null; latest_record_date: string | null }>(`
-      SELECT
-        COUNT(*)::text AS count,
-        MIN((occurred_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date)::text AS oldest_record_date,
-        MAX((occurred_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date)::text AS latest_record_date
+  const [bootstrap, latestResult] = await Promise.all([
+    readDatabaseBootstrapState(),
+    database.query<{ latest_record_date: string | null }>(`
+      SELECT ((occurred_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date)::text AS latest_record_date
       FROM transfers
+      ORDER BY occurred_at DESC
+      LIMIT 1
     `),
   ]);
   return {
-    transferCount: Number(countResult.rows[0]?.count ?? 0),
-    oldestRecordDate: countResult.rows[0]?.oldest_record_date ?? undefined,
-    latestRecordDate: countResult.rows[0]?.latest_record_date ?? undefined,
-    syncCheckpoint: parseSyncCheckpoint(configResult.rows[0]?.sync_state),
+    ...bootstrap,
+    latestRecordDate: latestResult.rows[0]?.latest_record_date ?? undefined,
   };
 }
 

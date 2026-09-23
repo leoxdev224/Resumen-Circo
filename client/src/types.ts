@@ -6,4 +6,4 @@ export interface Transfer { id:string; occurredAt:string; account:string; counte
 export interface AccountSummary { account:string; count:number; inbound:number; outbound:number; charged:number; expected:number; deviation:number; }
 export interface Summary { count:number; inbound:number; outbound:number; net:number; charged:number; expected:number; deviation:number; accountCount:number; clientCount:number; accounts:AccountSummary[]; }
 export interface AuditResponse { transfers:Transfer[]; summary:Summary; }
-export interface SyncStatus { transferCount: number; oldestRecordDate?: string; latestRecordDate?: string; syncing: boolean; }
+export interface SyncStatus { latestRecordDate?: string; syncing: boolean; }

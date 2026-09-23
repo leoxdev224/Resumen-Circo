@@ -130,14 +130,15 @@ export default function App() {
       if (!active) return;
       setAuth(status);
       if (!status.authenticated) return;
-      return Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured)), getSyncStatus().then(setSyncStatus)]).then(load);
+      void getSyncStatus().then(setSyncStatus).catch((error: Error) => { if (active) setNotice(error.message); });
+      return Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured))]).then(load);
     }).catch((error: Error) => { if (active) setNotice(error.message); });
     return () => { active = false; };
   }, [load]);
 
   async function signIn(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    try { setBusy(true); const status = await login(loginEmail, loginPassword); setAuth(status); setLoginPassword(''); await Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured)), getSyncStatus().then(setSyncStatus)]); await load(); }
+    try { setBusy(true); const status = await login(loginEmail, loginPassword); setAuth(status); setLoginPassword(''); await Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured))]); void getSyncStatus().then(setSyncStatus).catch((error: Error) => setNotice(error.message)); await load(); }
     catch (error) { setNotice((error as Error).message); }
     finally { setBusy(false); }
   }

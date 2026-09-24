@@ -66,7 +66,7 @@ export class LocalAuditStore {
     if (mutation.config !== undefined) this.config = mutation.config;
     const sourceKey = mutation.sourceKey ?? 'martin';
     if (mutation.syncCheckpoint !== undefined || mutation.syncStatus !== undefined || mutation.syncPage !== undefined || mutation.syncError !== undefined) {
-      const current = this.syncStates[sourceKey] ?? { hasTransfers: false, status: mutation.syncCheckpoint ? 'error' : 'sin_sincronizar', page: 0 };
+      const current = this.syncStates[sourceKey] ?? { hasTransfers: false, status: mutation.syncCheckpoint ? 'pausado' : 'sin_sincronizar', page: 0 };
       this.syncStates[sourceKey] = {
         ...current,
         syncCheckpoint: mutation.syncCheckpoint === undefined ? current.syncCheckpoint : mutation.syncCheckpoint ?? undefined,

@@ -45,7 +45,7 @@ export interface DatabaseSyncState {
   hasTransfers: boolean;
   latestRecordDate?: string;
   syncCheckpoint?: DatabaseSyncCheckpoint;
-  status: 'sin_sincronizar' | 'sincronizando' | 'completo' | 'error';
+  status: 'sin_sincronizar' | 'sincronizando' | 'pausado' | 'completo' | 'error';
   page: number;
   error?: string;
 }
@@ -160,7 +160,7 @@ async function ensureSchema(): Promise<void> {
     )`);
     await database.query(`INSERT INTO viewer_sync_state (source_key, checkpoint, status, page)
       SELECT 'martin', sync_state,
-        CASE WHEN sync_state ? 'cursor' THEN 'sincronizando' ELSE 'completo' END,
+        CASE WHEN sync_state ? 'cursor' THEN 'pausado' ELSE 'completo' END,
         CASE WHEN (sync_state->>'page') ~ '^[0-9]+$' THEN (sync_state->>'page')::integer ELSE 0 END
       FROM audit_config WHERE id = 'default'
       ON CONFLICT (source_key) DO NOTHING`);

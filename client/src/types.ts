@@ -8,4 +8,4 @@ export interface Summary { count:number; inbound:number; outbound:number; net:nu
 export interface AuditResponse { transfers:Transfer[]; summary:Summary; }
 export interface Viewer { key: string; email: string; name: string; apiConfigured: boolean; }
 export interface BillingDay { date:string; amount:number; walletFee:number; platformFee:number; globalFee:number; count:number; }
-export interface SyncStatus { latestRecordDate?: string; status: 'sin_sincronizar' | 'sincronizando' | 'completo' | 'error'; page:number; checkpoint?: {from:string;to:string;page:number}; error?:string; }
+export interface SyncStatus { latestRecordDate?: string; status: 'sin_sincronizar' | 'sincronizando' | 'pausado' | 'completo' | 'error'; page:number; checkpoint?: {from:string;to:string;page:number}; error?:string; }

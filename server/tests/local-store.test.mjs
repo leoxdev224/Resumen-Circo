@@ -76,6 +76,7 @@ test('existing JSON data is retained byte-for-byte while incoming pages are appe
   assert.deepEqual(migrated.transfers, initial.transfers);
   assert.deepEqual(migrated.syncCheckpoint, initial.syncCheckpoint);
   assert.deepEqual(migrated.syncStates.martin.syncCheckpoint, initial.syncCheckpoint);
+  assert.equal(migrated.syncStates.martin.status, 'pausado');
   assert.equal((await store.mutate({ transfers: [transfer('next-page')], syncCheckpoint: checkpoint(11) })).inserted, 1);
   assert.equal(await readFile(f.path, 'utf8'), baseline);
   const journal = await readFile(f.journalPath, 'utf8');

@@ -1,8 +1,8 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { getAudit, getAuthStatus, getConfig, getHealth, getSyncStatus, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
-import type { AccountSummary, AuditResponse, AuthStatus, Config, Summary, SyncStatus, Transfer } from './types';
+import { getAudit, getAuthStatus, getBilling, getConfig, getHealth, getSyncStatus, getViewers, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
+import type { AccountSummary, AuditResponse, AuthStatus, BillingDay, Config, Summary, SyncStatus, Transfer, Viewer } from './types';
 
-type View = 'summary' | 'daily' | 'transactions' | 'commissions' | 'config';
+type View = 'summary' | 'daily' | 'transactions' | 'commissions' | 'billing' | 'config';
 type Flow = { inbound: number; outbound: number };
 type CommissionRow = { account: string; count: number; inboundCount: number; outboundCount: number; summaryCount: number; inbound: number; outbound: number; payInVolume: number; payOutVolume: number; volume: number; walletFee: number; platformFee: number; payInFee: number; payOutFee: number; charged: number; expected: number; difference: number; effectiveRate: number };
 
@@ -118,10 +118,13 @@ export default function App() {
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [apiReady, setApiReady] = useState(false);
+  const [viewers, setViewers] = useState<Viewer[]>([]);
+  const [sourceKey, setSourceKey] = useState('martin');
+  const [billing, setBilling] = useState<BillingDay[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
-  const params = useMemo(() => { const value = new URLSearchParams(); if (from) value.set('from', from); if (to) value.set('to', to); if (query) value.set('q', query); if (onlyDeviation) value.set('onlyDeviation', '1'); return value; }, [from, to, query, onlyDeviation]);
+  const params = useMemo(() => { const value = new URLSearchParams({ sourceKey }); if (from) value.set('from', from); if (to) value.set('to', to); if (query) value.set('q', query); if (onlyDeviation) value.set('onlyDeviation', '1'); return value; }, [sourceKey, from, to, query, onlyDeviation]);
   const load = useCallback(async () => { try { setAudit(await getAudit(params)); } catch (error) { setNotice((error as Error).message); } }, [params]);
 
   useEffect(() => {
@@ -130,15 +133,28 @@ export default function App() {
       if (!active) return;
       setAuth(status);
       if (!status.authenticated) return;
-      void getSyncStatus().then(setSyncStatus).catch((error: Error) => { if (active) setNotice(error.message); });
-      return Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured))]).then(load);
+      void getSyncStatus(sourceKey).then((value) => { if (active) setSyncStatus(value); }).catch((error: Error) => { if (active) setNotice(error.message); });
+      return Promise.all([getConfig(), getHealth(sourceKey), getViewers(), getAudit(params)]).then(([nextConfig, health, nextViewers, nextAudit]) => { if (!active) return; setConfig(nextConfig); setApiReady(health.apiConfigured); setViewers(nextViewers); setAudit(nextAudit); });
     }).catch((error: Error) => { if (active) setNotice(error.message); });
     return () => { active = false; };
-  }, [load]);
+  }, [sourceKey, params]);
+
+  useEffect(() => {
+    if (!auth?.authenticated || !from || !to) return;
+    let active = true;
+    void getBilling(sourceKey, from, to).then((rows) => { if (active) setBilling(rows); }).catch((error: Error) => { if (active) setNotice(error.message); });
+    return () => { active = false; };
+  }, [auth?.authenticated, sourceKey, from, to]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    const timer = window.setInterval(() => { void getSyncStatus(sourceKey).then(setSyncStatus).catch(() => undefined); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [auth?.authenticated, sourceKey]);
 
   async function signIn(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    try { setBusy(true); const status = await login(loginEmail, loginPassword); setAuth(status); setLoginPassword(''); await Promise.all([getConfig().then(setConfig), getHealth().then((health) => setApiReady(health.apiConfigured))]); void getSyncStatus().then(setSyncStatus).catch((error: Error) => setNotice(error.message)); await load(); }
+    try { setBusy(true); const status = await login(loginEmail, loginPassword); setAuth(status); setLoginPassword(''); await Promise.all([getConfig().then(setConfig), getHealth(sourceKey).then((health) => setApiReady(health.apiConfigured)), getViewers().then(setViewers)]); void getSyncStatus(sourceKey).then(setSyncStatus).catch((error: Error) => setNotice(error.message)); await load(); }
     catch (error) { setNotice((error as Error).message); }
     finally { setBusy(false); }
   }
@@ -157,29 +173,30 @@ export default function App() {
       const parsed = file.name.toLowerCase().endsWith('.json') ? JSON.parse(raw) : csvRows(raw);
       const transfers = Array.isArray(parsed) ? parsed : parsed.transfers;
       if (!Array.isArray(transfers)) throw new Error('El JSON debe ser un arreglo o incluir transfers.');
-      const result = await importTransfers(transfers);
+      const result = await importTransfers(sourceKey, transfers);
       setNotice(`Se importaron ${result.imported} transferencias.`);
-      await Promise.all([load(), getSyncStatus().then(setSyncStatus)]);
+      await Promise.all([load(), getSyncStatus(sourceKey).then(setSyncStatus)]);
     } catch (error) { setNotice((error as Error).message); }
     finally { setBusy(false); event.target.value = ''; }
   }
 
   async function sync(): Promise<void> {
-    const syncFrom = syncStatus?.latestRecordDate ?? todayIso();
-    const syncTo = todayIso();
+    const syncFrom = syncStatus?.checkpoint?.from ?? syncStatus?.latestRecordDate ?? (sourceKey === 'martin' ? todayIso() : '2026-01-01');
+    const syncTo = syncStatus?.checkpoint?.to ?? todayIso();
     if (syncFrom > syncTo) { setNotice('La última fecha descargada es posterior a hoy; no hay registros pendientes para sincronizar.'); return; }
     try {
       setBusy(true);
-      const result = await syncTransfers(syncFrom, syncTo);
-      const nextParams = new URLSearchParams({ from: syncFrom, to: syncTo });
+      const result = await syncTransfers(sourceKey, syncFrom, syncTo);
+      const nextParams = new URLSearchParams({ sourceKey, from: syncFrom, to: syncTo });
       setFrom(syncFrom);
       setTo(syncTo);
       setNotice(`Sincronización del ${formatRecordDate(syncFrom)} al ${formatRecordDate(syncTo)}: ${result.received} movimientos recibidos, ${result.inserted} nuevos.`);
-      const [nextAudit, nextStatus] = await Promise.all([getAudit(nextParams), getSyncStatus()]);
+      const [nextAudit, nextStatus, nextBilling] = await Promise.all([getAudit(nextParams), getSyncStatus(sourceKey), getBilling(sourceKey, syncFrom, syncTo)]);
       setAudit(nextAudit);
       setSyncStatus(nextStatus);
+      setBilling(nextBilling);
     }
-    catch (error) { setNotice((error as Error).message); }
+    catch (error) { setNotice((error as Error).message); void getSyncStatus(sourceKey).then(setSyncStatus).catch(() => undefined); }
     finally { setBusy(false); }
   }
 
@@ -203,11 +220,11 @@ export default function App() {
   return <>
     <header>
       <div className="brand"><b>C</b>circo<span>/audit</span></div>
-      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['commissions', 'Comisiones'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>{label}</button>)}</nav>
+      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['commissions', 'Comisiones'], ['billing', 'Facturación'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>{label}</button>)}</nav>
       <div className="header-actions"><span className="user-pill">{auth.email}</span><button className="link" onClick={() => void signOut()}>Salir</button><div className={`status ${apiReady ? 'ready' : ''}`}><i /> {apiReady ? 'API lista' : 'Modo local'}</div></div>
     </header>
     <main>
-      <section className="hero"><div><p className="eyebrow">CONTROL FINANCIERO</p><h1>Comisiones claras,<br /><em>desvíos visibles.</em></h1><p>Un resumen simple de lo entrante, lo saliente y lo cobrado de más.</p><div className="notice sync-status" aria-live="polite">{syncStatus ? syncStatus.latestRecordDate ? <><strong>Último registro descargado: {formatRecordDate(syncStatus.latestRecordDate)}.</strong><span>Al sincronizar, se revisará desde esa fecha hasta hoy, inclusive.</span></> : <strong>Todavía no hay registros descargados; se consultarán los movimientos de hoy.</strong> : <span>Consultando la última fecha descargada…</span>}</div></div><div className="actions"><button className="primary" disabled={busy || !syncStatus} onClick={() => void sync()}>Sincronizar API</button><label className="button">Importar CSV / JSON<input hidden type="file" accept=".csv,.json" onChange={upload} /></label></div></section>
+      <section className="hero"><div><p className="eyebrow">CONTROL FINANCIERO</p><h1>Comisiones claras,<br /><em>desvíos visibles.</em></h1><p>Un resumen simple de lo entrante, lo saliente y lo cobrado de más.</p><label className="viewer-select">Visualizador<select value={sourceKey} disabled={busy} onChange={(event) => { setSourceKey(event.target.value); setAudit({ transfers: [], summary: emptySummary }); setBilling([]); setSyncStatus(null); setApiReady(false); setQuery(''); setNotice(''); }}>{viewers.map((viewer) => <option key={viewer.key} value={viewer.key}>{viewer.name} · {viewer.email}</option>)}</select></label><div className="notice sync-status" aria-live="polite">{syncStatus ? <><strong>Estado: {{ sin_sincronizar: 'Sin sincronizar', sincronizando: 'Sincronizando', completo: 'Completo', error: 'Con error' }[syncStatus.status]}.</strong><span>{syncStatus.latestRecordDate ? `Último registro: ${formatRecordDate(syncStatus.latestRecordDate)}.` : 'Todavía no hay registros.'} {syncStatus.page > 0 ? `Página ${syncStatus.page}.` : ''} {syncStatus.checkpoint ? `Pendiente: ${syncStatus.checkpoint.from} al ${syncStatus.checkpoint.to}.` : ''}</span>{syncStatus.error && <span>{syncStatus.error}</span>}</> : <span>Consultando el estado…</span>}</div></div><div className="actions"><button className="primary" disabled={busy || !syncStatus || !apiReady || syncStatus.status === 'sincronizando'} onClick={() => void sync()}>{busy ? 'Sincronizando…' : 'Sincronizar API'}</button><label className="button">Importar CSV / JSON<input hidden type="file" accept=".csv,.json" onChange={upload} /></label></div></section>
       <Filters from={from} to={to} query={query} onlyDeviation={onlyDeviation} setFrom={setFrom} setTo={setTo} setQuery={setQuery} setOnlyDeviation={setOnlyDeviation} apply={() => void load()} />
       {notice && <div className="notice">{notice}<button onClick={() => setNotice('')}>×</button></div>}
       {view !== 'commissions' && <Metrics summary={audit.summary} />}
@@ -215,6 +232,7 @@ export default function App() {
       {view === 'daily' && <DailyView rows={rows} />}
       {view === 'transactions' && <TransactionsView transfers={audit.transfers} onExport={() => exportCsv(audit.transfers)} />}
       {view === 'commissions' && <CommissionsView transfers={audit.transfers} from={from} to={to} />}
+      {view === 'billing' && <BillingView rows={billing} from={from} to={to} />}
       {view === 'config' && <ConfigView config={config} setConfig={setConfig} save={(nextConfig) => void updateRules(nextConfig)} busy={busy} />}
     </main>
   </>;
@@ -346,6 +364,11 @@ function ConfigView({ config, setConfig, save, busy }: { config: Config; setConf
   }
 
   return <section className="panel config-view"><div className="panel-head"><div><p className="eyebrow">CONFIGURACIÓN</p><h2>Reglas de auditoría</h2></div></div><p>El token de HG permanece en el servidor. Acá solo se editan las reglas de cálculo.</p><div className="rate-summary"><strong>Pay In total: {pct.format(config.capRates.IN)}</strong><span>Billetera {pct.format(config.walletRate)} + Plataforma {pct.format(config.contractedRates.TRANSACTION)}</span><span>Pay Out {pct.format(config.capRates.OUT)} · C2C {pct.format(config.contractedRates.C2C_INTERCOMPANY)}</span></div><div className="settings"><label>Fee billetera · Pay In<input type="text" inputMode="decimal" value={draft.walletRate} onChange={(event) => setDraft({ ...draft, walletRate: event.target.value })} /></label>{(['IN', 'OUT'] as const).map((key) => <label key={key}>Tope global · {key}<input type="text" inputMode="decimal" value={draft.capRates[key]} onChange={(event) => setDraft({ ...draft, capRates: { ...draft.capRates, [key]: event.target.value } })} /></label>)}{(['TRANSACTION', 'OUTBOUND', 'C2C_INTERCOMPANY'] as const).map((key) => <label key={key}>Pactado · {key}<input type="text" inputMode="decimal" value={draft.contractedRates[key]} onChange={(event) => setDraft({ ...draft, contractedRates: { ...draft.contractedRates, [key]: event.target.value } })} /></label>)}</div>{error && <div className="notice">{error}</div>}<div className="actions right"><button className="primary" disabled={busy} onClick={submit}>Guardar reglas</button></div></section>;
+}
+
+function BillingView({ rows, from, to }: { rows: BillingDay[]; from: string; to: string }) {
+  const totals = rows.reduce((sum, row) => ({ amount: sum.amount + row.amount, walletFee: sum.walletFee + row.walletFee, platformFee: sum.platformFee + row.platformFee, globalFee: sum.globalFee + row.globalFee, count: sum.count + row.count }), { amount: 0, walletFee: 0, platformFee: 0, globalFee: 0, count: 0 });
+  return <section className="panel"><div className="panel-head"><div><p className="eyebrow">FACTURACIÓN</p><h2>Entradas del {from} al {to}</h2><small>Todos los movimientos entrantes del visualizador seleccionado.</small></div></div><section className="commission-metrics"><Metric label="Volumen" value={format(totals.amount)} detail={`${totals.count.toLocaleString('es-AR')} movimientos`} /><Metric label="Fee billetera" value={format(totals.walletFee)} detail="Total del período" /><Metric label="Fee plataforma" value={format(totals.platformFee)} detail="Total del período" /><Metric label="Fee global" value={format(totals.globalFee)} detail="Total del período" /></section><div className="scroll"><table><thead><tr><th>Fecha</th><th>Movimientos</th><th>Volumen</th><th>Fee billetera</th><th>Fee plataforma</th><th>Fee global</th></tr></thead><tbody>{rows.length === 0 ? <tr><td colSpan={6} className="empty">No hay movimientos entrantes en este período.</td></tr> : rows.map((row) => <tr key={row.date}><td>{row.date}</td><td>{row.count.toLocaleString('es-AR')}</td><td>{format(row.amount)}</td><td>{format(row.walletFee)}</td><td>{format(row.platformFee)}</td><td>{format(row.globalFee)}</td></tr>)}</tbody></table></div></section>;
 }
 
 function Metric({ label, value, detail, bad = false }: { label: string; value: string; detail: string; bad?: boolean }) { return <article className={`metric ${bad ? 'bad' : ''}`}><p>{label}</p><strong>{value}</strong><small>{detail}</small></article>; }

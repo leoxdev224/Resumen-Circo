@@ -9,6 +9,7 @@ export interface DatabaseConfig {
 
 export interface DatabaseTransfer {
   id: string;
+  sourceKey?: string;
   occurredAt: string;
   account: string;
   counterparty: string;
@@ -44,13 +45,20 @@ export interface DatabaseSyncState {
   hasTransfers: boolean;
   latestRecordDate?: string;
   syncCheckpoint?: DatabaseSyncCheckpoint;
+  status: 'sin_sincronizar' | 'sincronizando' | 'completo' | 'error';
+  page: number;
+  error?: string;
 }
 
 export interface DatabaseMutation {
+  sourceKey?: string;
   transfers?: DatabaseTransfer[];
   config?: DatabaseConfig;
   // Undefined preserves the checkpoint; null explicitly clears it.
   syncCheckpoint?: DatabaseSyncCheckpoint | null;
+  syncStatus?: DatabaseSyncState['status'];
+  syncError?: string | null;
+  syncPage?: number;
 }
 
 let pool: Pool | null = null;
@@ -73,10 +81,18 @@ function asNumber(value: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+async function ensureConcurrentIndex(database: Pool, name: string, definition: string): Promise<void> {
+  const state = await database.query<{ indisvalid: boolean }>('SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)', [name]);
+  // An interrupted concurrent build leaves an invalid index; retry it safely.
+  if (state.rows[0] && !state.rows[0].indisvalid) await database.query(`DROP INDEX CONCURRENTLY ${name}`);
+  await database.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON transfers ${definition}`);
+}
+
 async function ensureSchema(): Promise<void> {
   const database = getPool();
   if (!schemaPromise) {
-    schemaPromise = database.query(`
+    schemaPromise = (async () => {
+    await database.query(`
       CREATE TABLE IF NOT EXISTS audit_config (
         id TEXT PRIMARY KEY,
         wallet_rate NUMERIC NOT NULL,
@@ -118,7 +134,60 @@ async function ensureSchema(): Promise<void> {
       CREATE INDEX IF NOT EXISTS transfers_occurred_at_idx ON transfers (occurred_at DESC);
       CREATE INDEX IF NOT EXISTS transfers_account_idx ON transfers (account);
       CREATE INDEX IF NOT EXISTS transfers_reference_idx ON transfers (reference);
-    `).then(() => undefined);
+    `);
+    const primaryKey = await database.query<{ columns: string[] }>(`SELECT array_agg(a.attname ORDER BY u.ordinality)::text[] AS columns
+      FROM pg_constraint c
+      JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS u(attnum, ordinality) ON TRUE
+      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+      WHERE c.conrelid = 'transfers'::regclass AND c.contype = 'p'`);
+    const columns = primaryKey.rows[0]?.columns;
+    const oldKey = JSON.stringify(columns) === JSON.stringify(['id']);
+    if (!oldKey && JSON.stringify(columns) !== JSON.stringify(['source_key', 'id'])) throw new Error(`Clave primaria de transfers inesperada: ${JSON.stringify(columns)}`);
+    if (oldKey) {
+      const references = await database.query<{ count: string }>("SELECT COUNT(*)::text AS count FROM pg_constraint WHERE contype = 'f' AND confrelid = 'transfers'::regclass");
+      if (Number(references.rows[0]?.count) > 0) throw new Error('La clave primaria de transfers tiene referencias externas; revisá esas restricciones antes de migrar.');
+    }
+    // Existing rows belong to Martín. PostgreSQL adds a constant default without
+    // rewriting the millions of existing rows.
+    await database.query("ALTER TABLE transfers ADD COLUMN IF NOT EXISTS source_key TEXT NOT NULL DEFAULT 'martin'");
+    await database.query(`CREATE TABLE IF NOT EXISTS viewer_sync_state (
+      source_key TEXT PRIMARY KEY,
+      checkpoint JSONB NOT NULL DEFAULT '{}'::jsonb,
+      status TEXT NOT NULL DEFAULT 'sin_sincronizar',
+      page INTEGER NOT NULL DEFAULT 0,
+      error TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    await database.query(`INSERT INTO viewer_sync_state (source_key, checkpoint, status, page)
+      SELECT 'martin', sync_state,
+        CASE WHEN sync_state ? 'cursor' THEN 'sincronizando' ELSE 'completo' END,
+        CASE WHEN (sync_state->>'page') ~ '^[0-9]+$' THEN (sync_state->>'page')::integer ELSE 0 END
+      FROM audit_config WHERE id = 'default'
+      ON CONFLICT (source_key) DO NOTHING`);
+    if (oldKey) {
+      // Build the replacement key without holding a table lock for the index scan.
+      const state = await database.query<{ indisvalid: boolean }>('SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)', ['transfers_source_id_uidx']);
+      if (state.rows[0] && !state.rows[0].indisvalid) await database.query('DROP INDEX CONCURRENTLY transfers_source_id_uidx');
+      await database.query('CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS transfers_source_id_uidx ON transfers (source_key, id)');
+    }
+    await database.query(`DO $$ DECLARE old_key TEXT; key_columns TEXT[]; BEGIN
+      SELECT c.conname, array_agg(a.attname ORDER BY u.ordinality)
+        INTO old_key, key_columns
+      FROM pg_constraint c
+      JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS u(attnum, ordinality) ON TRUE
+      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+      WHERE c.conrelid = 'transfers'::regclass AND c.contype = 'p'
+      GROUP BY c.conname;
+      IF key_columns = ARRAY['id']::TEXT[] THEN
+        EXECUTE format('ALTER TABLE transfers DROP CONSTRAINT %I', old_key);
+        ALTER TABLE transfers ADD CONSTRAINT transfers_pkey PRIMARY KEY USING INDEX transfers_source_id_uidx;
+      ELSIF key_columns IS DISTINCT FROM ARRAY['source_key', 'id']::TEXT[] THEN
+        RAISE EXCEPTION 'Unexpected transfers primary key: %', key_columns;
+      END IF;
+    END $$`);
+    await ensureConcurrentIndex(database, 'transfers_source_occurred_idx', '(source_key, occurred_at DESC)');
+    await ensureConcurrentIndex(database, 'transfers_source_account_idx', '(source_key, account)');
+    })().catch((error) => { schemaPromise = undefined; throw error; });
   }
   await schemaPromise;
 }
@@ -126,6 +195,7 @@ async function ensureSchema(): Promise<void> {
 function rowToTransfer(row: QueryResultRow): DatabaseTransfer {
   return {
     id: String(row.id),
+    sourceKey: String(row.source_key ?? 'martin'),
     occurredAt: new Date(row.occurred_at).toISOString(),
     account: String(row.account),
     counterparty: String(row.counterparty ?? ''),
@@ -183,6 +253,7 @@ export async function readDatabaseConfig(defaultConfig: DatabaseConfig): Promise
 }
 
 export interface DatabaseTransferQuery {
+  sourceKey: string;
   from?: string;
   to?: string;
   query?: string;
@@ -226,6 +297,7 @@ function buildTransferWhere(query: DatabaseTransferQuery): { where: string; valu
   const clauses: string[] = [];
   const values: unknown[] = [];
   const parameter = (value: unknown): string => { values.push(value); return `$${values.length}`; };
+  clauses.push(`t.source_key = ${parameter(query.sourceKey)}`);
   // The live ledger is filtered by transaction time. These range predicates can
   // use transfers_occurred_at_idx, unlike casting every row to date/text.
   if (query.from) clauses.push(`t.occurred_at >= (${parameter(query.from)}::text || 'T00:00:00Z')::timestamptz`);
@@ -246,7 +318,7 @@ export async function readDatabaseTransfers(query: DatabaseTransferQuery, limit 
   const { where, values } = buildTransferWhere(query);
   values.push(limit);
   const result = await database.query(`
-    SELECT id, occurred_at, account, counterparty, client, direction, type, amount,
+    SELECT source_key, id, occurred_at, account, counterparty, client, direction, type, amount,
       platform_fee, network_fee, global_fee, reference, status, source, invoice_id,
       period_start, period_end, transferred_amount, withdrawal_amount, volume, effective_fee_rate
     FROM transfers t ${where} ORDER BY t.occurred_at DESC LIMIT $${values.length}
@@ -293,8 +365,8 @@ export async function readDatabaseAuditSummary(query: DatabaseTransferQuery): Pr
   };
 }
 
-/** Daily inbound volume and fees for an explicit set of HG accounts. */
-export async function readDatabaseViewerBilling(accounts: string[], from: string, to: string): Promise<DatabaseBillingDay[]> {
+/** Daily inbound volume and fees for one HG viewer. */
+export async function readDatabaseViewerBilling(sourceKey: string, from: string, to: string): Promise<DatabaseBillingDay[]> {
   const database = getPool();
   await ensureSchema();
   const result = await database.query(`
@@ -305,13 +377,12 @@ export async function readDatabaseViewerBilling(accounts: string[], from: string
       COALESCE(SUM(t.global_fee), 0)::text AS global_fee,
       COUNT(*)::text AS count
     FROM transfers t
-    WHERE t.direction = 'IN'
-      AND t.account = ANY($1::text[])
+    WHERE t.source_key = $1 AND t.direction = 'IN'
       AND t.occurred_at >= ($2 || 'T00:00:00Z')::timestamptz
       AND t.occurred_at < (($3::date + 1)::text || 'T00:00:00Z')::timestamptz
     GROUP BY (t.occurred_at AT TIME ZONE 'UTC')::date
     ORDER BY (t.occurred_at AT TIME ZONE 'UTC')::date
-  `, [accounts, from, to]);
+  `, [sourceKey, from, to]);
   return result.rows.map((row) => ({
     date: String(row.date), amount: asNumber(row.amount), walletFee: asNumber(row.wallet_fee),
     platformFee: asNumber(row.platform_fee), globalFee: asNumber(row.global_fee), count: asNumber(row.count),
@@ -341,21 +412,26 @@ export async function readDatabaseBootstrapState(): Promise<Pick<DatabaseSyncSta
 }
 
 /** Sync metadata uses the occurred_at index and never aggregates the complete ledger. */
-export async function readDatabaseSyncState(): Promise<DatabaseSyncState> {
+export async function readDatabaseSyncState(sourceKey: string): Promise<DatabaseSyncState> {
   const database = getPool();
   await ensureSchema();
-  const [bootstrap, latestResult] = await Promise.all([
-    readDatabaseBootstrapState(),
+  const [syncResult, latestResult] = await Promise.all([
+    database.query('SELECT checkpoint, status, page, error FROM viewer_sync_state WHERE source_key = $1', [sourceKey]),
     database.query<{ latest_record_date: string | null }>(`
       SELECT ((occurred_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date)::text AS latest_record_date
-      FROM transfers
+      FROM transfers WHERE source_key = $1
       ORDER BY occurred_at DESC
       LIMIT 1
-    `),
+    `, [sourceKey]),
   ]);
+  const state = syncResult.rows[0];
   return {
-    ...bootstrap,
+    hasTransfers: Boolean(latestResult.rows[0]),
     latestRecordDate: latestResult.rows[0]?.latest_record_date ?? undefined,
+    syncCheckpoint: parseSyncCheckpoint(state?.checkpoint),
+    status: state?.status ?? 'sin_sincronizar',
+    page: Number(state?.page ?? 0),
+    error: state?.error ?? undefined,
   };
 }
 
@@ -363,7 +439,8 @@ export async function writeDatabaseMutation(mutation: DatabaseMutation, defaultC
   const database = getPool();
   await ensureSchema();
   const client = await database.connect();
-  const transfers = [...new Map((mutation.transfers ?? []).map(transfer => [transfer.id, transfer])).values()];
+  const sourceKey = mutation.sourceKey ?? 'martin';
+  const transfers = [...new Map((mutation.transfers ?? []).map(transfer => [`${transfer.sourceKey ?? 'martin'}:${transfer.id}`, transfer])).values()];
   let inserted = 0;
   try {
     await client.query('BEGIN');
@@ -378,6 +455,7 @@ export async function writeDatabaseMutation(mutation: DatabaseMutation, defaultC
 
     for (let offset = 0; offset < transfers.length; offset += 500) {
       const batch = transfers.slice(offset, offset + 500).map(transfer => ({
+        source_key: transfer.sourceKey ?? 'martin',
         id: transfer.id,
         occurred_at: transfer.occurredAt,
         account: transfer.account,
@@ -406,18 +484,18 @@ export async function writeDatabaseMutation(mutation: DatabaseMutation, defaultC
       const result = await client.query<{ inserted: string }>(`
         WITH incoming AS (
           SELECT * FROM jsonb_to_recordset($1::jsonb) AS input(
-            id TEXT, occurred_at TIMESTAMPTZ, account TEXT, counterparty TEXT, client TEXT,
+            source_key TEXT, id TEXT, occurred_at TIMESTAMPTZ, account TEXT, counterparty TEXT, client TEXT,
             direction TEXT, type TEXT, amount NUMERIC, platform_fee NUMERIC, network_fee NUMERIC,
             global_fee NUMERIC, reference TEXT, status TEXT, source TEXT, invoice_id TEXT,
             period_start TEXT, period_end TEXT, transferred_amount NUMERIC, withdrawal_amount NUMERIC,
             volume NUMERIC, effective_fee_rate NUMERIC, raw JSONB
           )
         ), existing AS (
-          SELECT COUNT(*) AS count FROM transfers JOIN incoming USING (id)
+          SELECT COUNT(*) AS count FROM transfers JOIN incoming USING (source_key, id)
         ), upserted AS (
-          INSERT INTO transfers (id, occurred_at, account, counterparty, client, direction, type, amount, platform_fee, network_fee, global_fee, reference, status, source, invoice_id, period_start, period_end, transferred_amount, withdrawal_amount, volume, effective_fee_rate, raw)
-          SELECT id, occurred_at, account, counterparty, client, direction, type, amount, platform_fee, network_fee, global_fee, reference, status, source, invoice_id, period_start, period_end, transferred_amount, withdrawal_amount, volume, effective_fee_rate, raw FROM incoming
-          ON CONFLICT (id) DO UPDATE SET occurred_at = EXCLUDED.occurred_at, account = EXCLUDED.account, counterparty = EXCLUDED.counterparty,
+          INSERT INTO transfers (source_key, id, occurred_at, account, counterparty, client, direction, type, amount, platform_fee, network_fee, global_fee, reference, status, source, invoice_id, period_start, period_end, transferred_amount, withdrawal_amount, volume, effective_fee_rate, raw)
+          SELECT source_key, id, occurred_at, account, counterparty, client, direction, type, amount, platform_fee, network_fee, global_fee, reference, status, source, invoice_id, period_start, period_end, transferred_amount, withdrawal_amount, volume, effective_fee_rate, raw FROM incoming
+          ON CONFLICT (source_key, id) DO UPDATE SET occurred_at = EXCLUDED.occurred_at, account = EXCLUDED.account, counterparty = EXCLUDED.counterparty,
             client = EXCLUDED.client, direction = EXCLUDED.direction, type = EXCLUDED.type, amount = EXCLUDED.amount,
             platform_fee = EXCLUDED.platform_fee, network_fee = EXCLUDED.network_fee, global_fee = EXCLUDED.global_fee,
             reference = EXCLUDED.reference, status = EXCLUDED.status, source = EXCLUDED.source, invoice_id = EXCLUDED.invoice_id,
@@ -440,8 +518,14 @@ export async function writeDatabaseMutation(mutation: DatabaseMutation, defaultC
         WHERE id = 'default'
       `, [config.walletRate, config.capRates.IN, config.capRates.OUT, config.contractedRates.TRANSACTION, config.contractedRates.OUTBOUND, config.contractedRates.C2C_INTERCOMPANY, config.accountRates]);
     }
-    if (mutation.syncCheckpoint !== undefined) {
-      await client.query("UPDATE audit_config SET sync_state = $1::jsonb, updated_at = NOW() WHERE id = 'default'", [JSON.stringify(mutation.syncCheckpoint ?? {})]);
+    if (mutation.syncCheckpoint !== undefined || mutation.syncStatus !== undefined || mutation.syncPage !== undefined || mutation.syncError !== undefined) {
+      await client.query('INSERT INTO viewer_sync_state (source_key) VALUES ($1) ON CONFLICT (source_key) DO NOTHING', [sourceKey]);
+      await client.query(`UPDATE viewer_sync_state SET
+        checkpoint = CASE WHEN $2::boolean THEN $3::jsonb ELSE checkpoint END,
+        status = COALESCE($4, status), page = COALESCE($5, page),
+        error = CASE WHEN $6::boolean THEN $7 ELSE error END,
+        updated_at = NOW() WHERE source_key = $1`,
+        [sourceKey, mutation.syncCheckpoint !== undefined, JSON.stringify(mutation.syncCheckpoint ?? {}), mutation.syncStatus ?? null, mutation.syncPage ?? null, mutation.syncError !== undefined, mutation.syncError ?? null]);
     }
     await client.query('COMMIT');
     return { inserted };

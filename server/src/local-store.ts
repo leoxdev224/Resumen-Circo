@@ -1,12 +1,13 @@
 import { createReadStream } from 'node:fs';
 import { mkdir, open, readFile, truncate } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type { DatabaseConfig, DatabaseMutation, DatabaseSyncCheckpoint, DatabaseTransfer } from './db.js';
+import type { DatabaseConfig, DatabaseMutation, DatabaseSyncCheckpoint, DatabaseSyncState, DatabaseTransfer } from './db.js';
 
 export interface LocalStoreSnapshot {
   config: DatabaseConfig;
   transfers: DatabaseTransfer[];
   syncCheckpoint?: DatabaseSyncCheckpoint;
+  syncStates: Record<string, DatabaseSyncState>;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -40,7 +41,7 @@ export class LocalAuditStore {
   readonly journalPath: string;
   private config: DatabaseConfig;
   private transfers = new Map<string, DatabaseTransfer>();
-  private checkpoint?: DatabaseSyncCheckpoint;
+  private syncStates: Record<string, DatabaseSyncState> = {};
   private loaded = false;
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -58,11 +59,22 @@ export class LocalAuditStore {
   private apply(mutation: DatabaseMutation): number {
     let inserted = 0;
     for (const transfer of mutation.transfers ?? []) {
-      if (!this.transfers.has(transfer.id)) inserted += 1;
-      this.transfers.set(transfer.id, transfer);
+      const key = `${transfer.sourceKey ?? 'martin'}:${transfer.id}`;
+      if (!this.transfers.has(key)) inserted += 1;
+      this.transfers.set(key, transfer);
     }
     if (mutation.config !== undefined) this.config = mutation.config;
-    if (mutation.syncCheckpoint !== undefined) this.checkpoint = mutation.syncCheckpoint ?? undefined;
+    const sourceKey = mutation.sourceKey ?? 'martin';
+    if (mutation.syncCheckpoint !== undefined || mutation.syncStatus !== undefined || mutation.syncPage !== undefined || mutation.syncError !== undefined) {
+      const current = this.syncStates[sourceKey] ?? { hasTransfers: false, status: mutation.syncCheckpoint ? 'error' : 'sin_sincronizar', page: 0 };
+      this.syncStates[sourceKey] = {
+        ...current,
+        syncCheckpoint: mutation.syncCheckpoint === undefined ? current.syncCheckpoint : mutation.syncCheckpoint ?? undefined,
+        status: mutation.syncStatus ?? current.status,
+        page: mutation.syncPage ?? current.page,
+        error: mutation.syncError === undefined ? current.error : mutation.syncError ?? undefined,
+      };
+    }
     return inserted;
   }
 
@@ -70,7 +82,7 @@ export class LocalAuditStore {
     if (this.loaded) return;
     this.config = structuredClone(this.defaultConfig);
     this.transfers.clear();
-    this.checkpoint = undefined;
+    this.syncStates = {};
     let baseline: string | undefined;
     try { baseline = await readFile(this.snapshotPath, 'utf8'); }
     catch (error) { if (!missingFile(error)) throw error; }
@@ -116,7 +128,7 @@ export class LocalAuditStore {
   read(): Promise<LocalStoreSnapshot> {
     return this.serial(async () => {
       await this.load();
-      return { config: structuredClone(this.config), transfers: [...this.transfers.values()], syncCheckpoint: this.checkpoint ? { ...this.checkpoint } : undefined };
+      return { config: structuredClone(this.config), transfers: [...this.transfers.values()], syncCheckpoint: this.syncStates.martin?.syncCheckpoint, syncStates: structuredClone(this.syncStates) };
     });
   }
 

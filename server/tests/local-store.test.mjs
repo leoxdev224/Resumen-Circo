@@ -72,7 +72,10 @@ test('existing JSON data is retained byte-for-byte while incoming pages are appe
   const baseline = `${JSON.stringify(initial, null, 2)}\r\n`;
   await writeFile(f.path, baseline);
   const store = f.open();
-  assert.deepEqual(await store.read(), initial);
+  const migrated = await store.read();
+  assert.deepEqual(migrated.transfers, initial.transfers);
+  assert.deepEqual(migrated.syncCheckpoint, initial.syncCheckpoint);
+  assert.deepEqual(migrated.syncStates.martin.syncCheckpoint, initial.syncCheckpoint);
   assert.equal((await store.mutate({ transfers: [transfer('next-page')], syncCheckpoint: checkpoint(11) })).inserted, 1);
   assert.equal(await readFile(f.path, 'utf8'), baseline);
   const journal = await readFile(f.journalPath, 'utf8');
@@ -85,6 +88,17 @@ test('existing JSON data is retained byte-for-byte while incoming pages are appe
   assert.equal(reopened.transfers.length, 251);
   assert.deepEqual(reopened.config, initial.config);
   assert.deepEqual(reopened.syncCheckpoint, checkpoint(11));
+});
+
+test('same transaction ID and independent checkpoints survive restart for different viewers', async (t) => {
+  const f = await fixture(t);
+  const store = f.open();
+  assert.equal((await store.mutate({ sourceKey: 'martin', transfers: [transfer('shared', { sourceKey: 'martin' })], syncCheckpoint: checkpoint(4) })).inserted, 1);
+  assert.equal((await store.mutate({ sourceKey: 'recash', transfers: [transfer('shared', { sourceKey: 'recash' })], syncCheckpoint: checkpoint(9) })).inserted, 1);
+  const reopened = await f.open().read();
+  assert.equal(reopened.transfers.length, 2);
+  assert.equal(reopened.syncStates.martin.syncCheckpoint.page, 4);
+  assert.equal(reopened.syncStates.recash.syncCheckpoint.page, 9);
 });
 
 test('a fresh store persists pages, checkpoint, and complete raw transaction fields across restart', async (t) => {

@@ -343,6 +343,7 @@ export class HgClient {
   async forEachTransactionPage(options: Pick<HgSyncOptions, 'from' | 'to' | 'cursor' | 'startPage'>, onPage: (transactions: JsonRecord[], progress: HgSyncPageProgress) => Promise<void>): Promise<number> {
     const { from, to } = options;
     const seenPages = new Set<string>();
+    const recentPages: string[] = [];
     let received = 0;
     let cursor = options.cursor ?? '';
     for (let page = options.startPage ?? 1; page <= MAX_TRANSACTION_PAGES; page += 1) {
@@ -355,7 +356,11 @@ export class HgClient {
       // hours and make the integration issue visible to the operator.
       const pageKey = batch.map((transaction) => text(transaction.id) || text(transaction.externalID) || text(transaction.createdAt)).join('|');
       if (pageKey && seenPages.has(pageKey)) throw new Error('HG Cash repitió una página de transacciones. La sincronización se detuvo para evitar un bucle.');
-      if (pageKey) seenPages.add(pageKey);
+      if (pageKey) {
+        seenPages.add(pageKey);
+        recentPages.push(pageKey);
+        if (recentPages.length > 16) seenPages.delete(recentPages.shift()!);
+      }
       const pageDates = batch.map((transaction) => invoiceDate(transaction.externalDate || transaction.createdAt)).filter((date): date is number => date !== undefined);
       const oldest = pageDates.length ? new Date(Math.min(...pageDates)).toISOString().slice(0, 10) : 'sin fecha';
       const newest = pageDates.length ? new Date(Math.max(...pageDates)).toISOString().slice(0, 10) : 'sin fecha';

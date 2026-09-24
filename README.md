@@ -1,5 +1,37 @@
 # Circo / Audit
 
+## Tres visualizadores HG Cash
+
+La aplicación separa los movimientos, cursores y estados de `MARTIN` (`martin.cuentaa1@gmail.com`), `THOMY` (`recashgestion@gmail.com`) y `VICTOR` (`gestionusdt@atomicmail.io`). El selector recibe esa lista desde el backend; los tokens nunca llegan al navegador. Las cuentas de cada visualizador se obtienen de sus propios movimientos sincronizados.
+
+En el `.env` de la VPS configurá estas líneas con los valores reales, sin comillas ni espacios alrededor de `=`:
+
+```text
+HG_MARTIN_TOKEN=<token_actual_de_MARTIN>
+HG_RECASH_TOKEN=<token_de_THOMY>
+HG_GESTIONUSDT_TOKEN=<token_de_VICTOR>
+```
+
+Si el token actual de Martín ya está en `HG_TOKEN`, podés conservar esa línea y dejar `HG_MARTIN_TOKEN` sin definir. Las otras dos variables son independientes. `.env` está ignorado por Git y nunca debe copiarse al frontend. El webhook existente se asigna a MARTIN; no registres un webhook de THOMY o VICTOR en esa misma URL hasta contar con rutas y secretos separados.
+
+El primer inicio con PostgreSQL agrega `source_key = 'martin'` a los registros existentes, crea una clave primaria compuesta `(source_key, id)` y migra el cursor anterior a `viewer_sync_state` para MARTIN. Los registros y el cursor existentes se conservan. Los índices nuevos se construyen de forma concurrente; en una tabla de millones de filas el primer arranque puede tardar. Hacé un respaldo de la base y desplegá en una ventana de mantenimiento. No hace falta descargar nuevamente el histórico de MARTIN.
+
+Para descargar el histórico de THOMY y VICTOR, seleccioná cada uno y pulsá **Sincronizar API**. La primera descarga arranca el `2026-01-01` y termina en el día de inicio de la sincronización. Cada página se confirma con su cursor en PostgreSQL; si el proceso se interrumpe, el mismo botón reanuda el rango pendiente. En la siguiente sincronización se incorporan los días nuevos. La sección **Facturación** suma en PostgreSQL todo el período visible para el visualizador elegido.
+
+En la VPS, después de editar `.env`, desplegá desde `C:\Users\Administrator\Desktop\Resumen-Circo`:
+
+```powershell
+pm2 stop circo-audit
+git pull origin main
+npm ci
+npm run check
+npm run build
+pm2 restart circo-audit --update-env
+pm2 logs circo-audit --lines 50
+```
+
+Confirmá en la interfaz que MARTIN conserva sus datos y su cursor, y que THOMY y VICTOR aparecen sin sincronizar antes de iniciar sus descargas.
+
 Aplicación local para auditar las comisiones de transferencias. Replica y amplía la lógica observada en el HAR de HG Cash:
 
 - registra comisión de plataforma, billetera/COELSA y comisión global;

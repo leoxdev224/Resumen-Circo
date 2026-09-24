@@ -3,16 +3,17 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import express, { type Request, type Response } from 'express';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDatabaseConfigured, readDatabaseAuditSummary, readDatabaseBootstrapState, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint, type DatabaseSyncState } from './db.js';
+import { isDatabaseConfigured, readDatabaseAuditSummary, readDatabaseBootstrapState, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, readDatabaseViewerBilling, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint, type DatabaseSyncState } from './db.js';
 import { LocalAuditStore } from './local-store.js';
 import { syncHgTransactionPages } from './hg.js';
+import { getViewer, publicViewers, viewerToken, type ViewerKey } from './viewers.js';
 
 type Direction = 'IN' | 'OUT';
 type FeeType = 'TRANSACTION' | 'OUTBOUND' | 'C2C_INTERCOMPANY';
 type NumberMap = Record<string, number>;
 
 interface AuditConfig { walletRate: number; capRates: Record<Direction, number>; contractedRates: Record<FeeType, number>; accountRates: Record<string, Partial<Record<FeeType, number>>>; }
-interface Transfer { id: string; occurredAt: string; account: string; counterparty: string; client?: string; direction: Direction; type: FeeType; amount: number; platformFee: number; networkFee: number; globalFee: number; reference: string; status: string; source: string; invoiceId?: string; periodStart?: string; periodEnd?: string; transferredAmount?: number; withdrawalAmount?: number; volume?: number; effectiveFeeRate?: number; raw?: Raw; }
+interface Transfer { id: string; sourceKey?: string; occurredAt: string; account: string; counterparty: string; client?: string; direction: Direction; type: FeeType; amount: number; platformFee: number; networkFee: number; globalFee: number; reference: string; status: string; source: string; invoiceId?: string; periodStart?: string; periodEnd?: string; transferredAmount?: number; withdrawalAmount?: number; volume?: number; effectiveFeeRate?: number; raw?: Raw; }
 interface AuditTransfer extends Transfer { contractedRate: number; capRate: number; platformRate: number; globalRate: number; expectedPlatformFee: number; expectedGlobalFee: number; platformDeviation: number; deviation: number; }
 interface Store { config: AuditConfig; transfers: Transfer[]; syncCheckpoint?: DatabaseSyncCheckpoint; }
 type Raw = Record<string, unknown>;
@@ -34,7 +35,7 @@ const emptyStore: Store = { config: { walletRate: 0.0102, capRates: { IN: 0.03, 
 const localStore = new LocalAuditStore(STORE_PATH, emptyStore.config);
 let databaseReady: Promise<void> | undefined;
 let writeQueue: Promise<unknown> = Promise.resolve();
-let syncRunning = false;
+const syncRunning = new Set<ViewerKey>();
 
 async function prepareDatabase(): Promise<void> {
   if (!databaseReady) {
@@ -55,18 +56,22 @@ async function readStore(): Promise<Store> {
   return readDatabaseStore(emptyStore.config);
 }
 
-async function readSyncState(): Promise<DatabaseSyncState> {
+async function readSyncState(sourceKey: ViewerKey): Promise<DatabaseSyncState> {
   if (!isDatabaseConfigured()) {
     const store = await localStore.read();
-    const dates = store.transfers.map((transfer) => transfer.occurredAt.slice(0, 10)).filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort();
+    const dates = store.transfers.filter((transfer) => transfer.sourceKey === sourceKey).map((transfer) => transfer.occurredAt.slice(0, 10)).filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort();
+    const saved = store.syncStates[sourceKey];
     return {
-      hasTransfers: store.transfers.length > 0,
+      hasTransfers: dates.length > 0,
       latestRecordDate: dates.at(-1),
-      syncCheckpoint: store.syncCheckpoint,
+      syncCheckpoint: saved?.syncCheckpoint,
+      status: saved?.status ?? 'sin_sincronizar',
+      page: saved?.page ?? 0,
+      error: saved?.error,
     };
   }
   await prepareDatabase();
-  return readDatabaseSyncState();
+  return readDatabaseSyncState(sourceKey);
 }
 
 async function readConfig(): Promise<AuditConfig> {
@@ -129,7 +134,7 @@ function normalize(raw: Raw): Transfer {
   return { id, occurredAt: normalizeDate(text(raw, 'occurredAt', 'occurred_at', 'created_at', 'date', 'timestamp', 'Fecha') || new Date().toISOString()), account: text(raw, 'account', 'account_name', 'user', 'wallet', 'customer', 'Cuenta') || 'Sin cuenta', counterparty: text(raw, 'counterparty', 'destination', 'recipient', 'beneficiary', 'Destino nombre', 'Destino CUIT', 'Destino CBU', 'Destino CVU'), client: text(raw, 'client', 'cliente', 'Usuario') || undefined, direction: flow, type, amount: Math.abs(asNumber(amountValue)), platformFee, networkFee, globalFee: suppliedGlobal === undefined || suppliedGlobal === null ? platformFee + networkFee : Math.abs(asNumber(suppliedGlobal)), reference: text(raw, 'reference', 'coelsa_id', 'external_id', 'COELSA', 'External ID', 'ID') || id, status: text(raw, 'status', 'state', 'Estado') || 'Completada', source: text(raw, 'source', 'Origen') || 'import', invoiceId: text(raw, 'invoiceId', 'invoice_id') || undefined, periodStart: text(raw, 'periodStart', 'period_start') || undefined, periodEnd: text(raw, 'periodEnd', 'period_end') || undefined, transferredAmount: raw.transferredAmount === undefined ? undefined : asNumber(raw.transferredAmount), withdrawalAmount: raw.withdrawalAmount === undefined ? undefined : asNumber(raw.withdrawalAmount), volume: raw.volume === undefined ? undefined : asNumber(raw.volume), effectiveFeeRate: raw.effectiveFeeRate === undefined ? undefined : asNumber(raw.effectiveFeeRate), raw };
 }
 function audit(item: Transfer, config: AuditConfig): AuditTransfer { const contractedRate = asNumber(config.accountRates[item.account]?.[item.type] ?? config.contractedRates[item.type]); const capRate = asNumber(config.capRates[item.direction]); return { ...item, contractedRate, capRate, platformRate: item.amount ? item.platformFee / item.amount : 0, globalRate: item.amount ? item.globalFee / item.amount : 0, expectedPlatformFee: item.amount * contractedRate, expectedGlobalFee: item.amount * capRate, platformDeviation: item.amount * contractedRate - item.platformFee, deviation: item.amount * capRate - item.globalFee }; }
-function filterAudits(store: Store, query: Request['query']): AuditTransfer[] { const from=String(query.from ?? ''), to=String(query.to ?? ''), q=String(query.q ?? '').toLocaleLowerCase('es-AR'), deviations=query.onlyDeviation === '1'; return store.transfers.map((item) => audit(item, store.config)).filter((item) => { const date=(item.periodStart || item.occurredAt).slice(0,10); return (!from || date >= from) && (!to || date <= to) && (!q || `${item.account} ${item.counterparty} ${item.client ?? ''} ${item.id} ${item.reference}`.toLocaleLowerCase('es-AR').includes(q)) && (!deviations || Math.abs(item.deviation) > .01); }).sort((a,b) => b.occurredAt.localeCompare(a.occurredAt)); }
+function filterAudits(store: Store, query: Request['query'], sourceKey: ViewerKey): AuditTransfer[] { const from=String(query.from ?? ''), to=String(query.to ?? ''), q=String(query.q ?? '').toLocaleLowerCase('es-AR'), deviations=query.onlyDeviation === '1'; return store.transfers.filter((item) => (item.sourceKey ?? 'martin') === sourceKey).map((item) => audit(item, store.config)).filter((item) => { const date=(item.periodStart || item.occurredAt).slice(0,10); return (!from || date >= from) && (!to || date <= to) && (!q || `${item.account} ${item.counterparty} ${item.client ?? ''} ${item.id} ${item.reference}`.toLocaleLowerCase('es-AR').includes(q)) && (!deviations || Math.abs(item.deviation) > .01); }).sort((a,b) => b.occurredAt.localeCompare(a.occurredAt)); }
 function movement(item: Transfer): { inbound: number; outbound: number } {
   const inbound = item.transferredAmount ?? (item.direction === 'IN' ? item.amount : 0);
   const outbound = item.withdrawalAmount ?? (item.direction === 'OUT' ? item.amount : 0);
@@ -213,7 +218,7 @@ app.post('/webhooks/hg', express.raw({ type: 'application/json', limit: '5mb' })
     if (!rawTransaction) return res.status(200).json({ received: true, processed: false });
 
     const item = normalize(normalizeHgWebhookTransaction(rawTransaction));
-    await mutateStore({ transfers: [{ ...item, source: 'hg-webhook', raw: rawTransaction }] });
+    await mutateStore({ sourceKey: 'martin', transfers: [{ ...item, sourceKey: 'martin', source: 'hg-webhook', raw: rawTransaction }] });
     return res.status(200).json({ received: true, processed: true, id: item.id });
   } catch (error) { next(error); }
 });
@@ -221,48 +226,62 @@ app.use(express.json({ limit: '5mb' }));
 app.get('/api/auth/status', (req, res) => { const session = currentSession(req); res.json({ configured: Boolean(adminPasswordHash), authenticated: Boolean(session), email: session?.email ?? null }); });
 app.post('/api/auth/login', (req, res) => { const email = String(req.body?.email ?? '').trim().toLowerCase(); const password = String(req.body?.password ?? ''); if (!adminPasswordHash) return res.status(503).json({ error: 'Falta configurar ADMIN_PASSWORD_HASH en el servidor.' }); if (email !== adminEmail || !validPassword(password)) return res.status(401).json({ error: 'Usuario o contraseña incorrectos.' }); const token = randomBytes(32).toString('hex'); sessions.set(token, { email: adminEmail, expiresAt: Date.now() + sessionDurationMs }); res.cookie(sessionCookie, token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: sessionDurationMs, path: '/' }); res.json({ configured: true, authenticated: true, email: adminEmail }); });
 app.post('/api/auth/logout', (req, res) => { const token = cookieValue(req, sessionCookie); if (token) sessions.delete(token); res.clearCookie(sessionCookie, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/' }); res.json({ configured: Boolean(adminPasswordHash), authenticated: false, email: null }); });
-app.get('/api/health', requireAuth, (_req, res) => res.json({ apiConfigured: Boolean(process.env.HG_TOKEN || process.env.HG_API_TOKEN), databaseConfigured: isDatabaseConfigured(), provider: 'hg-trpc', baseUrl: (process.env.HG_API_BASE_URL ?? 'https://api.hg.cash/trpc/').replace(/\/+$/, '') }));
+function requestedViewer(value: unknown): ViewerKey | undefined { return getViewer(value)?.key; }
+function validDate(value: unknown): value is string { return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)); }
+function redactTokens(value: string): string { return (['martin', 'recash', 'gestionusdt'] as ViewerKey[]).map(viewerToken).filter(Boolean).reduce((text, token) => text.replaceAll(token, '[redactado]'), value); }
+app.get('/api/viewers', requireAuth, (_req, res) => res.json(publicViewers()));
+app.get('/api/health', requireAuth, (req, res) => { const key = requestedViewer(req.query.sourceKey ?? 'martin'); if (!key) return res.status(400).json({ error: 'Visualizador inválido.' }); res.json({ apiConfigured: Boolean(viewerToken(key)), databaseConfigured: isDatabaseConfigured(), provider: 'hg-trpc' }); });
 app.get('/api/config', requireAuth, async (_req, res) => res.json(await readConfig()));
-app.get('/api/sync/status', requireAuth, async (_req, res) => {
-  const state = await readSyncState();
-  res.json({ latestRecordDate: state.latestRecordDate, syncing: Boolean(state.syncCheckpoint) });
+app.get('/api/sync/status', requireAuth, async (req, res) => {
+  const key = requestedViewer(req.query.sourceKey ?? 'martin'); if (!key) return res.status(400).json({ error: 'Visualizador inválido.' });
+  const state = await readSyncState(key);
+  res.json({ latestRecordDate: state.latestRecordDate, status: syncRunning.has(key) ? 'sincronizando' : state.status === 'sincronizando' ? 'error' : state.status, page: state.page, checkpoint: state.syncCheckpoint ? { from: state.syncCheckpoint.from, to: state.syncCheckpoint.to, page: state.syncCheckpoint.page } : undefined, error: state.error });
 });
 app.put('/api/config', requireAuth, async (req, res) => { const current=await readConfig(), update=req.body as Partial<AuditConfig>; const config={...current,...update,walletRate:update.walletRate ?? current.walletRate,capRates:{...current.capRates,...update.capRates},contractedRates:{...current.contractedRates,...update.contractedRates},accountRates:update.accountRates ?? current.accountRates}; await mutateStore({ config }); res.json(config); });
-app.get('/api/audit', requireAuth, async (req, res) => { const config=await readConfig(); const query={ from: String(req.query.from ?? ''), to: String(req.query.to ?? ''), query: String(req.query.q ?? ''), onlyDeviation: req.query.onlyDeviation === '1', capRates: config.capRates }; if (isDatabaseConfigured()) { const [records, summary] = await Promise.all([readDatabaseTransfers(query), readDatabaseAuditSummary(query)]); res.json({ transfers: records.map((item) => audit(item, config)), summary }); return; } const store=await readStore(); const transfers=filterAudits(store,req.query); res.json({transfers,summary:summary(transfers)}); });
-app.post('/api/transfers/import', requireAuth, async (req, res) => { const list=(req.body as {transfers?:unknown}).transfers; if(!Array.isArray(list))return res.status(400).json({error:'Esperaba un arreglo transfers.'}); await mutateStore({ transfers: records(list).map(normalize) }); res.status(201).json({imported:list.length}); });
+app.get('/api/audit', requireAuth, async (req, res) => { const sourceKey = requestedViewer(req.query.sourceKey ?? 'martin'); if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' }); const config=await readConfig(); const query={ sourceKey, from: String(req.query.from ?? ''), to: String(req.query.to ?? ''), query: String(req.query.q ?? ''), onlyDeviation: req.query.onlyDeviation === '1', capRates: config.capRates }; if (isDatabaseConfigured()) { const [records, summary] = await Promise.all([readDatabaseTransfers(query), readDatabaseAuditSummary(query)]); res.json({ transfers: records.map((item) => audit(item, config)), summary }); return; } const store=await readStore(); const transfers=filterAudits(store,req.query,sourceKey); res.json({transfers,summary:summary(transfers)}); });
+app.get('/api/billing/viewer', requireAuth, async (req, res) => { const sourceKey = requestedViewer(req.query.sourceKey ?? 'martin'); if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' }); const from = req.query.from, to = req.query.to; if (!validDate(from) || !validDate(to) || from > to) return res.status(400).json({ error: 'Indicá un rango de fechas válido.' }); if (isDatabaseConfigured()) return res.json(await readDatabaseViewerBilling(sourceKey, from, to)); const store = await readStore(); const grouped = new Map<string, {date:string;amount:number;walletFee:number;platformFee:number;globalFee:number;count:number}>(); for (const item of store.transfers) { const date = item.occurredAt.slice(0,10); if ((item.sourceKey ?? 'martin') !== sourceKey || item.direction !== 'IN' || date < from || date > to) continue; const row = grouped.get(date) ?? { date, amount:0, walletFee:0, platformFee:0, globalFee:0, count:0 }; row.amount += item.transferredAmount ?? item.amount; row.walletFee += item.networkFee; row.platformFee += item.platformFee; row.globalFee += item.globalFee; row.count++; grouped.set(date,row); } res.json([...grouped.values()].sort((a,b)=>a.date.localeCompare(b.date))); });
+app.post('/api/transfers/import', requireAuth, async (req, res) => { const sourceKey = requestedViewer(req.body?.sourceKey ?? 'martin'); if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' }); const list=(req.body as {transfers?:unknown}).transfers; if(!Array.isArray(list))return res.status(400).json({error:'Esperaba un arreglo transfers.'}); await mutateStore({ sourceKey, transfers: records(list).map((raw) => ({ ...normalize(raw), sourceKey })) }); res.status(201).json({imported:list.length}); });
 app.post('/api/sync', requireAuth, async (req, res, next) => {
-  if (syncRunning) return res.status(409).json({ error: 'Ya hay una sincronización en curso. Esperá a que termine; cada página se guarda automáticamente.' });
-  syncRunning = true;
+  const sourceKey = requestedViewer(req.body?.sourceKey ?? 'martin');
+  if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' });
+  const token = viewerToken(sourceKey);
+  if (!token) return res.status(503).json({ error: 'Falta configurar el token de este visualizador en el servidor.' });
+  if (syncRunning.has(sourceKey)) return res.status(409).json({ error: 'Este visualizador ya se está sincronizando.' });
+  syncRunning.add(sourceKey);
   try {
     const body = req.body as { from?: string; to?: string };
-    const from = body.from ?? '';
-    const to = body.to ?? '';
-    const state = await readSyncState();
+    const from = body.from ?? (sourceKey === 'martin' ? '' : '2026-01-01');
+    const to = body.to ?? new Date().toISOString().slice(0,10);
+    if (!validDate(from) || !validDate(to) || from > to) return res.status(400).json({ error: 'Indicá un rango de fechas válido.' });
+    const state = await readSyncState(sourceKey);
     const checkpoint = state.syncCheckpoint?.from === from && state.syncCheckpoint?.to === to ? state.syncCheckpoint : undefined;
-    if (state.syncCheckpoint && !checkpoint) await mutateStore({ syncCheckpoint: null });
+    if (state.syncCheckpoint && !checkpoint) return res.status(409).json({ error: `Hay una sincronización pendiente del ${state.syncCheckpoint.from} al ${state.syncCheckpoint.to}. Completá ese rango antes de iniciar otro.` });
+    await mutateStore({ sourceKey, syncStatus: 'sincronizando', syncError: null });
     if (checkpoint) console.info(`[HG sync] Reanudando desde la página ${checkpoint.page + 1}.`);
     let inserted = 0;
     let lastPage = checkpoint?.page ?? 0;
-    const received = await syncHgTransactionPages({ from: body.from, to: body.to, cursor: checkpoint?.cursor, startPage: checkpoint ? checkpoint.page + 1 : 1 }, async (incoming, progress) => {
+    const received = await syncHgTransactionPages({ from, to, token, cursor: checkpoint?.cursor, startPage: checkpoint ? checkpoint.page + 1 : 1 }, async (incoming, progress) => {
       const started = performance.now();
       const saved = await mutateStore({
-        transfers: incoming,
+        sourceKey, transfers: incoming.map((item) => ({ ...item, sourceKey })),
         syncCheckpoint: progress.complete ? null : { from, to, cursor: progress.nextCursor ?? '', page: progress.page, updatedAt: new Date().toISOString() },
+        syncStatus: progress.complete ? 'completo' : 'sincronizando', syncPage: progress.page,
       });
       inserted += saved.inserted;
       lastPage = progress.page;
       console.info(`[HG sync] Página ${progress.page} guardada: ${incoming.length} movimientos del rango (${Math.round(performance.now() - started)} ms).`);
     });
     res.json({ received, inserted, pages: lastPage, resumed: Boolean(checkpoint) });
-  } catch (error) { next(error); }
-  finally { syncRunning = false; }
+  } catch (error) { await mutateStore({ sourceKey, syncStatus: 'error', syncError: redactTokens(error instanceof Error ? error.message : 'Error inesperado.') }).catch(() => undefined); next(error); }
+  finally { syncRunning.delete(sourceKey); }
 });
 app.get('/healthz', (_req, res) => res.status(200).json({ ok: true }));
 app.use(express.static(CLIENT_DIST));
 app.use((req, res, next) => { if (req.method === 'GET' && !req.path.startsWith('/api')) { res.sendFile(resolve(CLIENT_DIST, 'index.html')); return; } next(); });
 app.use((error: Error, req: Request, res: Response, _next: express.NextFunction) => {
-  console.error(`[API] ${req.method} ${req.path} falló:`, error);
-  res.status(500).json({ error: error.message || 'Error inesperado.' });
+  const message = redactTokens(error.message || 'Error inesperado.');
+  console.error(`[API] ${req.method} ${req.path} falló: ${message}`);
+  res.status(500).json({ error: message });
 });
 export default app;
 if (!process.env.VERCEL) app.listen(port, () => console.log(`API de auditoría en http://localhost:${port}`));

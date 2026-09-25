@@ -115,11 +115,21 @@ function listFrom(payload: unknown): JsonRecord[] {
   return [];
 }
 
-function errorFrom(payload: unknown): string {
+export function errorFrom(payload: unknown): string {
   const value = unwrap(payload);
   if (!isRecord(value)) return '';
-  if (Array.isArray(value.errors) && value.errors[0]) return text(isRecord(value.errors[0]) ? value.errors[0].message : value.errors[0]);
-  return text(value.error ?? value.message);
+  const message = (input: unknown, depth = 0): string => {
+    if (typeof input === 'string') return input.trim();
+    if (depth > 5) return '';
+    if (Array.isArray(input)) return input.map((item) => message(item, depth + 1)).find(Boolean) ?? '';
+    if (!isRecord(input)) return '';
+    for (const key of ['message', 'json', 'error', 'errors', 'data']) {
+      const found = message(input[key], depth + 1);
+      if (found) return found;
+    }
+    return '';
+  };
+  return message(value.error ?? value.errors ?? value.message);
 }
 
 function invoiceDate(value: unknown, endOfDay = false): number | undefined {
@@ -265,6 +275,7 @@ export class HgClient {
     for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      let retryable = true;
       try {
         const response = await fetch(url, { headers: { Authorization: `Bearer ${this.token}`, Accept: 'application/json' }, signal: controller.signal });
         const body = await response.text();
@@ -272,15 +283,16 @@ export class HgClient {
         try { payload = JSON.parse(body) as unknown; } catch { /* HG may return plain text on errors. */ }
         if (response.ok) {
           const providerError = errorFrom(payload);
-          if (providerError) throw new Error(`HG Cash respondió un error: ${providerError}`);
+          if (providerError) { retryable = false; throw new Error(`HG Cash respondió un error: ${providerError}`); }
           return payload;
         }
         const providerError = errorFrom(payload);
         lastError = `HG Cash respondió ${response.status}${providerError ? `: ${providerError}` : '.'}`;
-        if (!RETRYABLE_STATUS.has(response.status) || attempt === RETRIES) throw new Error(lastError);
+        retryable = RETRYABLE_STATUS.has(response.status);
+        if (!retryable || attempt === RETRIES) throw new Error(lastError);
       } catch (error) {
         lastError = error instanceof Error && error.name === 'AbortError' ? 'HG Cash agotó el tiempo de espera.' : error instanceof Error ? error.message : lastError;
-        if (attempt === RETRIES) throw new Error(lastError);
+        if (!retryable || attempt === RETRIES) throw new Error(lastError);
       } finally {
         clearTimeout(timeout);
       }
@@ -297,6 +309,7 @@ export class HgClient {
     for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      let retryable = true;
       try {
         const response = await fetch(url, { headers: { Authorization: `Bearer ${this.token}`, Accept: 'application/json' }, signal: controller.signal });
         const body = await response.text();
@@ -304,15 +317,16 @@ export class HgClient {
         try { payload = JSON.parse(body) as unknown; } catch { /* HG may return plain text on errors. */ }
         if (response.ok) {
           const providerError = errorFrom(payload);
-          if (providerError) throw new Error(`HG Cash respondió un error: ${providerError}`);
+          if (providerError) { retryable = false; throw new Error(`HG Cash respondió un error: ${providerError}`); }
           return Array.isArray(payload) ? payload : [];
         }
         const providerError = errorFrom(payload);
         lastError = `HG Cash respondió ${response.status}${providerError ? `: ${providerError}` : '.'}`;
-        if (!RETRYABLE_STATUS.has(response.status) || attempt === RETRIES) throw new Error(lastError);
+        retryable = RETRYABLE_STATUS.has(response.status);
+        if (!retryable || attempt === RETRIES) throw new Error(lastError);
       } catch (error) {
         lastError = error instanceof Error && error.name === 'AbortError' ? 'HG Cash agotó el tiempo de espera.' : error instanceof Error ? error.message : lastError;
-        if (attempt === RETRIES) throw new Error(lastError);
+        if (!retryable || attempt === RETRIES) throw new Error(lastError);
       } finally {
         clearTimeout(timeout);
       }

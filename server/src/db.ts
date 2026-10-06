@@ -47,6 +47,7 @@ export interface DatabaseSyncCheckpoint {
   cursor: string;
   page: number;
   updatedAt: string;
+  mode?: 'auto' | 'manual';
 }
 
 export interface DatabaseSyncState {
@@ -56,6 +57,7 @@ export interface DatabaseSyncState {
   status: 'sin_sincronizar' | 'sincronizando' | 'pausado' | 'completo' | 'error';
   page: number;
   error?: string;
+  autoFrontierId?: string;
 }
 
 export interface DatabaseMutation {
@@ -67,6 +69,7 @@ export interface DatabaseMutation {
   syncStatus?: DatabaseSyncState['status'];
   syncError?: string | null;
   syncPage?: number;
+  autoFrontierId?: string;
 }
 
 let pool: Pool | null = null;
@@ -166,8 +169,10 @@ async function ensureSchema(): Promise<void> {
       status TEXT NOT NULL DEFAULT 'sin_sincronizar',
       page INTEGER NOT NULL DEFAULT 0,
       error TEXT,
+      auto_frontier_id TEXT,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`);
+    await database.query('ALTER TABLE viewer_sync_state ADD COLUMN IF NOT EXISTS auto_frontier_id TEXT');
     await database.query(`INSERT INTO viewer_sync_state (source_key, checkpoint, status, page)
       SELECT 'martin', sync_state,
         CASE WHEN sync_state ? 'cursor' THEN 'pausado' ELSE 'completo' END,
@@ -473,7 +478,7 @@ export async function readDatabaseSyncState(sourceKey: string): Promise<Database
   const database = getPool();
   await ensureSchema();
   const [syncResult, latestResult] = await Promise.all([
-    database.query('SELECT checkpoint, status, page, error FROM viewer_sync_state WHERE source_key = $1', [sourceKey]),
+    database.query('SELECT checkpoint, status, page, error, auto_frontier_id FROM viewer_sync_state WHERE source_key = $1', [sourceKey]),
     database.query<{ latest_record_date: string | null }>(`
       SELECT ((occurred_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date)::text AS latest_record_date
       FROM transfers WHERE source_key = $1
@@ -489,6 +494,7 @@ export async function readDatabaseSyncState(sourceKey: string): Promise<Database
     status: state?.status ?? 'sin_sincronizar',
     page: Number(state?.page ?? 0),
     error: state?.error ?? undefined,
+    autoFrontierId: state?.auto_frontier_id ?? undefined,
   };
 }
 
@@ -575,14 +581,15 @@ export async function writeDatabaseMutation(mutation: DatabaseMutation, defaultC
         WHERE id = 'default'
       `, [config.walletRate, config.capRates.IN, config.capRates.OUT, config.contractedRates.TRANSACTION, config.contractedRates.OUTBOUND, config.contractedRates.C2C_INTERCOMPANY, config.accountRates, JSON.stringify(config.teams)]);
     }
-    if (mutation.syncCheckpoint !== undefined || mutation.syncStatus !== undefined || mutation.syncPage !== undefined || mutation.syncError !== undefined) {
+    if (mutation.syncCheckpoint !== undefined || mutation.syncStatus !== undefined || mutation.syncPage !== undefined || mutation.syncError !== undefined || mutation.autoFrontierId !== undefined) {
       await client.query('INSERT INTO viewer_sync_state (source_key) VALUES ($1) ON CONFLICT (source_key) DO NOTHING', [sourceKey]);
       await client.query(`UPDATE viewer_sync_state SET
         checkpoint = CASE WHEN $2::boolean THEN $3::jsonb ELSE checkpoint END,
         status = COALESCE($4, status), page = COALESCE($5, page),
         error = CASE WHEN $6::boolean THEN $7 ELSE error END,
+        auto_frontier_id = COALESCE($8, auto_frontier_id),
         updated_at = NOW() WHERE source_key = $1`,
-        [sourceKey, mutation.syncCheckpoint !== undefined, JSON.stringify(mutation.syncCheckpoint ?? {}), mutation.syncStatus ?? null, mutation.syncPage ?? null, mutation.syncError !== undefined, mutation.syncError ?? null]);
+        [sourceKey, mutation.syncCheckpoint !== undefined, JSON.stringify(mutation.syncCheckpoint ?? {}), mutation.syncStatus ?? null, mutation.syncPage ?? null, mutation.syncError !== undefined, mutation.syncError ?? null, mutation.autoFrontierId ?? null]);
     }
     await client.query('COMMIT');
     return { inserted };

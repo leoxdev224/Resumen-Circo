@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { isDatabaseConfigured, readDatabaseAccounts, readDatabaseAuditSummary, readDatabaseBootstrapState, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, readDatabaseViewerBilling, readDatabaseWeeklyClosureRows, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint, type DatabaseSyncState, type DatabaseTeam } from './db.js';
 import { LocalAuditStore } from './local-store.js';
 import { syncHgTransactionPages } from './hg.js';
-import { getViewer, publicViewers, viewerToken, type ViewerKey } from './viewers.js';
+import { getViewer, publicViewers, viewerToken, viewers, type ViewerKey } from './viewers.js';
 import { buildWeeklyClosures, sourceRowsFromTransfers, weekLabel, weeklyRange, type WeeklyClosureSourceRow } from './weekly-closures.js';
 
 type Direction = 'IN' | 'OUT';
@@ -20,6 +20,7 @@ interface Store { config: AuditConfig; transfers: Transfer[]; syncCheckpoint?: D
 type Raw = Record<string, unknown>;
 type Session = { email: string; expiresAt: number };
 class InputError extends Error {}
+class SyncConflictError extends Error {}
 
 const here = dirname(fileURLToPath(import.meta.url));
 loadDotenv({ path: resolve(here, '../../.env') });
@@ -72,6 +73,7 @@ async function readSyncState(sourceKey: ViewerKey): Promise<DatabaseSyncState> {
       status: saved?.status ?? 'sin_sincronizar',
       page: saved?.page ?? 0,
       error: saved?.error,
+      autoFrontierId: saved?.autoFrontierId,
     };
   }
   await prepareDatabase();
@@ -407,40 +409,84 @@ app.post('/api/weekly-closures/telegram', requireAuth, async (req, res, next) =>
   } catch (error) { next(error); }
 });
 app.post('/api/transfers/import', requireAuth, async (req, res) => { const sourceKey = requestedViewer(req.body?.sourceKey ?? 'martin'); if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' }); const list=(req.body as {transfers?:unknown}).transfers; if(!Array.isArray(list))return res.status(400).json({error:'Esperaba un arreglo transfers.'}); await mutateStore({ sourceKey, transfers: records(list).map((raw) => ({ ...normalize(raw), sourceKey })) }); res.status(201).json({imported:list.length}); });
-app.post('/api/sync', requireAuth, async (req, res, next) => {
-  const sourceKey = requestedViewer(req.body?.sourceKey ?? 'martin');
-  if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' });
-  const token = viewerToken(sourceKey);
-  if (!token) return res.status(503).json({ error: 'Falta configurar el token de este visualizador en el servidor.' });
-  if (syncRunning.has(sourceKey)) return res.status(409).json({ error: 'Este visualizador ya se está sincronizando.' });
+async function syncViewerRange(sourceKey: ViewerKey, from: string, to: string, automatic = false): Promise<{ received: number; inserted: number; pages: number; resumed: boolean }> {
+  if (syncRunning.has(sourceKey)) throw new SyncConflictError('Este visualizador ya se está sincronizando.');
   syncRunning.add(sourceKey);
+  let syncStarted = false;
   try {
-    const body = req.body as { from?: string; to?: string };
-    const from = body.from ?? (sourceKey === 'martin' ? '' : '2026-01-01');
-    const to = body.to ?? new Date().toISOString().slice(0,10);
-    if (!validDate(from) || !validDate(to) || from > to) return res.status(400).json({ error: 'Indicá un rango de fechas válido.' });
+    const token = viewerToken(sourceKey);
+    if (!token) throw new Error('Falta configurar el token de este visualizador en el servidor.');
     const state = await readSyncState(sourceKey);
     const checkpoint = state.syncCheckpoint?.from === from && state.syncCheckpoint?.to === to ? state.syncCheckpoint : undefined;
-    if (state.syncCheckpoint && !checkpoint) return res.status(409).json({ error: `Hay una sincronización pendiente del ${state.syncCheckpoint.from} al ${state.syncCheckpoint.to}. Completá ese rango antes de iniciar otro.` });
+    if (state.syncCheckpoint && !checkpoint) throw new SyncConflictError(`Hay una sincronización pendiente del ${state.syncCheckpoint.from} al ${state.syncCheckpoint.to}. Completá ese rango antes de iniciar otro.`);
+    const incremental = checkpoint ? checkpoint.mode === 'auto' : automatic;
     await mutateStore({ sourceKey, syncStatus: 'sincronizando', syncError: null });
-    if (checkpoint) console.info(`[HG sync] Reanudando desde la página ${checkpoint.page + 1}.`);
+    syncStarted = true;
+    if (checkpoint) console.info(`[HG sync ${sourceKey}] Reanudando desde la página ${checkpoint.page + 1}.`);
     let inserted = 0;
     let lastPage = checkpoint?.page ?? 0;
-    const received = await syncHgTransactionPages({ from, to, token, cursor: checkpoint?.cursor, startPage: checkpoint ? checkpoint.page + 1 : 1 }, async (incoming, progress) => {
-      const started = performance.now();
+    const received = await syncHgTransactionPages({ from, to, token, cursor: checkpoint?.cursor, startPage: checkpoint ? checkpoint.page + 1 : 1, stopAtId: incremental && !checkpoint ? state.autoFrontierId : undefined, useCreatedAtForRange: incremental }, async (incoming, progress) => {
+      const writeStarted = performance.now();
       const saved = await mutateStore({
         sourceKey, transfers: incoming.map((item) => ({ ...item, sourceKey })),
-        syncCheckpoint: progress.complete ? null : { from, to, cursor: progress.nextCursor ?? '', page: progress.page, updatedAt: new Date().toISOString() },
+        syncCheckpoint: progress.complete ? null : { from, to, cursor: progress.nextCursor ?? '', page: progress.page, updatedAt: new Date().toISOString(), mode: incremental ? 'auto' : 'manual' },
         syncStatus: progress.complete ? 'completo' : 'sincronizando', syncPage: progress.page,
+        autoFrontierId: progress.newestTransactionId,
       });
       inserted += saved.inserted;
       lastPage = progress.page;
-      console.info(`[HG sync] Página ${progress.page} guardada: ${incoming.length} movimientos del rango (${Math.round(performance.now() - started)} ms).`);
+      console.info(`[HG sync ${sourceKey}] Página ${progress.page} guardada: ${incoming.length} movimientos del rango (${Math.round(performance.now() - writeStarted)} ms).`);
     });
-    res.json({ received, inserted, pages: lastPage, resumed: Boolean(checkpoint) });
-  } catch (error) { await mutateStore({ sourceKey, syncStatus: 'error', syncError: redactTokens(error instanceof Error ? error.message : 'Error inesperado.') }).catch(() => undefined); next(error); }
+    return { received, inserted, pages: lastPage, resumed: Boolean(checkpoint) };
+  } catch (error) {
+    if (syncStarted) await mutateStore({ sourceKey, syncStatus: 'error', syncError: redactTokens(error instanceof Error ? error.message : 'Error inesperado.') }).catch(() => undefined);
+    throw error;
+  }
   finally { syncRunning.delete(sourceKey); }
+}
+
+app.post('/api/sync', requireAuth, async (req, res, next) => {
+  const sourceKey = requestedViewer(req.body?.sourceKey ?? 'martin');
+  if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' });
+  if (!viewerToken(sourceKey)) return res.status(503).json({ error: 'Falta configurar el token de este visualizador en el servidor.' });
+  const body = req.body as { from?: string; to?: string };
+  const from = body.from ?? (sourceKey === 'martin' ? '' : '2026-01-01');
+  const to = body.to ?? new Date().toISOString().slice(0,10);
+  if (!validDate(from) || !validDate(to) || from > to) return res.status(400).json({ error: 'Indicá un rango de fechas válido.' });
+  try { res.json(await syncViewerRange(sourceKey, from, to)); }
+  catch (error) { if (error instanceof SyncConflictError) return res.status(409).json({ error: error.message }); next(error); }
 });
+
+const AUTO_SYNC_INTERVAL_MS = 30 * 60 * 1000;
+let autoSyncRunning = false;
+function previousDay(date: string): string {
+  const value = new Date(`${date}T00:00:00Z`);
+  value.setUTCDate(value.getUTCDate() - 1);
+  return value.toISOString().slice(0, 10);
+}
+async function runAutoSync(): Promise<void> {
+  if (autoSyncRunning) return;
+  autoSyncRunning = true;
+  try {
+    for (const viewer of viewers) {
+      const sourceKey = viewer.key;
+      if (!viewerToken(sourceKey) || syncRunning.has(sourceKey)) continue;
+      try {
+        const state = await readSyncState(sourceKey);
+        // The first historical download is started by the operator. After that,
+        // each pass overlaps one day to catch delayed transactions.
+        if (!state.syncCheckpoint && (!state.hasTransfers || !state.latestRecordDate)) continue;
+        const from = state.syncCheckpoint?.from ?? previousDay(state.latestRecordDate!);
+        const to = state.syncCheckpoint?.to ?? new Date().toISOString().slice(0, 10);
+        if (from > to || !validDate(from) || !validDate(to)) continue;
+        const result = await syncViewerRange(sourceKey, from, to, !state.syncCheckpoint || state.syncCheckpoint.mode === 'auto');
+        console.info(`[HG auto ${sourceKey}] ${result.received} movimientos recibidos, ${result.inserted} nuevos.`);
+      } catch (error) {
+        console.error(`[HG auto ${sourceKey}] ${redactTokens(error instanceof Error ? error.message : 'Error inesperado.')}`);
+      }
+    }
+  } finally { autoSyncRunning = false; }
+}
 app.get('/healthz', (_req, res) => res.status(200).json({ ok: true }));
 app.use(express.static(CLIENT_DIST));
 app.use((req, res, next) => { if (req.method === 'GET' && !req.path.startsWith('/api')) { res.sendFile(resolve(CLIENT_DIST, 'index.html')); return; } next(); });
@@ -450,4 +496,16 @@ app.use((error: Error, req: Request, res: Response, _next: express.NextFunction)
   res.status(500).json({ error: message });
 });
 export default app;
-if (!process.env.VERCEL) app.listen(port, () => console.log(`API de auditoría en http://localhost:${port}`));
+if (!process.env.VERCEL) app.listen(port, () => {
+  console.log(`API de auditoría en http://localhost:${port}`);
+  if (process.env.HG_AUTO_SYNC_ENABLED === 'true') {
+    if (!isDatabaseConfigured()) console.warn('[HG auto] Requiere DATABASE_URL; la sincronización automática no se inició.');
+    else {
+      console.info('[HG auto] Sincronización habilitada cada 30 minutos.');
+      const firstRun = setTimeout(() => void runAutoSync(), 30_000);
+      firstRun.unref();
+      const interval = setInterval(() => void runAutoSync(), AUTO_SYNC_INTERVAL_MS);
+      interval.unref();
+    }
+  }
+});

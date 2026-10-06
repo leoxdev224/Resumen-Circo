@@ -36,6 +36,8 @@ interface HgSyncOptions {
   to?: string;
   cursor?: string;
   startPage?: number;
+  stopAtId?: string;
+  useCreatedAtForRange?: boolean;
   token?: string;
   baseUrl?: string;
   userMap?: UserMapEntry[];
@@ -45,6 +47,7 @@ export interface HgSyncPageProgress {
   page: number;
   nextCursor?: string;
   complete: boolean;
+  newestTransactionId?: string;
 }
 
 const DEFAULT_BASE_URL = 'https://api.hg.cash/trpc/';
@@ -354,7 +357,7 @@ export class HgClient {
     return payloads.map((payload) => asRecord(unwrap(payload)));
   }
 
-  async forEachTransactionPage(options: Pick<HgSyncOptions, 'from' | 'to' | 'cursor' | 'startPage'>, onPage: (transactions: JsonRecord[], progress: HgSyncPageProgress) => Promise<void>): Promise<number> {
+  async forEachTransactionPage(options: Pick<HgSyncOptions, 'from' | 'to' | 'cursor' | 'startPage' | 'stopAtId' | 'useCreatedAtForRange'>, onPage: (transactions: JsonRecord[], progress: HgSyncPageProgress) => Promise<void>): Promise<number> {
     const { from, to } = options;
     const seenPages = new Set<string>();
     const recentPages: string[] = [];
@@ -375,19 +378,23 @@ export class HgClient {
         recentPages.push(pageKey);
         if (recentPages.length > 16) seenPages.delete(recentPages.shift()!);
       }
-      const pageDates = batch.map((transaction) => invoiceDate(transaction.externalDate || transaction.createdAt)).filter((date): date is number => date !== undefined);
+      const transactionDate = (transaction: JsonRecord): unknown => options.useCreatedAtForRange ? transaction.createdAt || transaction.externalDate : transaction.externalDate || transaction.createdAt;
+      const pageDates = batch.map((transaction) => invoiceDate(transactionDate(transaction))).filter((date): date is number => date !== undefined);
       const oldest = pageDates.length ? new Date(Math.min(...pageDates)).toISOString().slice(0, 10) : 'sin fecha';
       const newest = pageDates.length ? new Date(Math.max(...pageDates)).toISOString().slice(0, 10) : 'sin fecha';
       console.info(`[HG sync] Página ${page}: ${batch.length} transacciones (${oldest} a ${newest}).`);
-      const matching = batch.filter((transaction) => inRange(transaction.externalDate || transaction.createdAt, from, to));
+      const matching = batch.filter((transaction) => inRange(transactionDate(transaction), from, to));
       received += matching.length;
       const start = invoiceDate(from);
       // transactions.getAll is ordered from newest to oldest. Once an entire page
       // predates the requested range, later pages cannot contribute any records.
       const reachedStart = start !== undefined && pageDates.length === batch.length && Math.max(...pageDates) < start;
+      const reachedFrontier = Boolean(options.stopAtId && batch.some((transaction) => `transaction:${text(transaction.id) || text(transaction.externalID)}` === options.stopAtId));
       const nextCursor = text(payload.nextCursor);
-      const complete = reachedStart || !nextCursor || nextCursor === cursor || batch.length === 0;
-      await onPage(matching, { page, nextCursor: complete ? undefined : nextCursor, complete });
+      const complete = reachedStart || reachedFrontier || !nextCursor || nextCursor === cursor || batch.length === 0;
+      const first = matching[0];
+      const newestTransactionId = page === 1 && first ? `transaction:${text(first.id) || text(first.externalID)}` : undefined;
+      await onPage(matching, { page, nextCursor: complete ? undefined : nextCursor, complete, newestTransactionId });
       if (complete) return received;
       cursor = nextCursor;
     }

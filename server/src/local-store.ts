@@ -74,7 +74,7 @@ export class LocalAuditStore {
       };
     }
     const sourceKey = mutation.sourceKey ?? 'martin';
-    if (mutation.syncCheckpoint !== undefined || mutation.syncStatus !== undefined || mutation.syncPage !== undefined || mutation.syncError !== undefined) {
+    if (mutation.syncCheckpoint !== undefined || mutation.syncStatus !== undefined || mutation.syncPage !== undefined || mutation.syncError !== undefined || mutation.autoFrontierId !== undefined) {
       const current = this.syncStates[sourceKey] ?? { hasTransfers: false, status: mutation.syncCheckpoint ? 'pausado' : 'sin_sincronizar', page: 0 };
       this.syncStates[sourceKey] = {
         ...current,
@@ -82,6 +82,7 @@ export class LocalAuditStore {
         status: mutation.syncStatus ?? current.status,
         page: mutation.syncPage ?? current.page,
         error: mutation.syncError === undefined ? current.error : mutation.syncError ?? undefined,
+        autoFrontierId: mutation.autoFrontierId ?? current.autoFrontierId,
       };
     }
     return inserted;

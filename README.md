@@ -18,6 +18,12 @@ El primer inicio con PostgreSQL agrega `source_key = 'martin'` a los registros e
 
 Para descargar el histórico de THOMY y VICTOR, seleccioná cada uno y pulsá **Sincronizar API**. La primera descarga arranca el `2026-01-01` y termina en el día de inicio de la sincronización. Cada página se confirma con su cursor en PostgreSQL; si el proceso se interrumpe, el mismo botón reanuda el rango pendiente. En la siguiente sincronización se incorporan los días nuevos. La sección **Facturación** suma en PostgreSQL todo el período visible para el visualizador elegido.
 
+### Sincronización automática cada 30 minutos
+
+En el `.env` de la VPS agregá `HG_AUTO_SYNC_ENABLED=true` y reiniciá PM2 con `pm2 restart circo-audit --update-env`. El servidor inicia una pasada 30 segundos después de arrancar y luego cada 30 minutos, aunque nadie tenga abierta la página. Procesa los visualizadores configurados uno por uno y evita iniciar una segunda descarga para el mismo visualizador. Necesita PostgreSQL (`DATABASE_URL`).
+
+El primer histórico de cada visualizador se inicia con **Sincronizar API**. Si quedó un cursor pendiente, la pasada automática reanuda ese rango. Cuando ya hay datos y no hay un rango pendiente, comienza desde los movimientos recientes y se detiene al encontrar el primero de la pasada anterior. Guarda una página de solapamiento y actualiza registros repetidos por `(source_key, id)`. Si todavía no existe esa referencia, consulta desde el día anterior al último movimiento guardado para establecerla. Los errores aparecen en el estado del visualizador y en `pm2 logs circo-audit`; la siguiente pasada vuelve a intentar desde el cursor guardado.
+
 En la VPS, después de editar `.env`, desplegá desde `C:\Users\Administrator\Desktop\Resumen-Circo`:
 
 ```powershell

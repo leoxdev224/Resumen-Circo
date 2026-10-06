@@ -202,6 +202,7 @@ async function ensureSchema(): Promise<void> {
     END $$`);
     await ensureConcurrentIndex(database, 'transfers_source_occurred_idx', '(source_key, occurred_at DESC)');
     await ensureConcurrentIndex(database, 'transfers_source_account_idx', '(source_key, account)');
+    await ensureConcurrentIndex(database, 'transfers_source_period_start_idx', '(source_key, period_start) WHERE period_start IS NOT NULL');
     })().catch((error) => { schemaPromise = undefined; throw error; });
   }
   await schemaPromise;
@@ -416,30 +417,36 @@ export async function readDatabaseViewerBilling(sourceKey: string, from: string,
 export async function readDatabaseWeeklyClosureRows(sourceKey: string, from: string, to: string): Promise<DatabaseWeeklyClosureRow[]> {
   const database = getPool();
   await ensureSchema();
-  const closingDate = (alias: string): string => `COALESCE(
-    CASE WHEN ${alias}.period_start ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN SUBSTRING(${alias}.period_start FROM 1 FOR 10)::date END,
-    (${alias}.occurred_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date
-  )`;
-  const transferClosingDate = closingDate('t');
-  const detailClosingDate = closingDate('detail');
   const result = await database.query(`
-    SELECT NULLIF(t.client, '') AS client, t.account,
-      COALESCE(SUM(COALESCE(t.transferred_amount, CASE WHEN t.direction = 'IN' THEN t.amount ELSE 0 END)), 0)::text AS transfer_amount
-    FROM transfers t
-    WHERE t.source_key = $1
-      AND ${transferClosingDate} BETWEEN $2::date AND $3::date
-      AND (
-        t.id NOT LIKE 'invoice:%'
-        OR NOT EXISTS (
-          SELECT 1 FROM transfers detail
-          WHERE detail.source_key = t.source_key AND detail.account = t.account
-            AND detail.id NOT LIKE 'invoice:%'
-            AND ${detailClosingDate} = ${transferClosingDate}
-        )
-      )
-    GROUP BY NULLIF(t.client, ''), t.account
-    HAVING SUM(COALESCE(t.transferred_amount, CASE WHEN t.direction = 'IN' THEN t.amount ELSE 0 END)) > 0
-    ORDER BY NULLIF(t.client, ''), t.account
+    WITH weekly AS MATERIALIZED (
+      SELECT t.id, t.client, t.account, t.transferred_amount, t.direction, t.amount,
+        SUBSTRING(t.period_start FROM 1 FOR 10)::date AS closing_date
+      FROM transfers t
+      WHERE t.source_key = $1
+        AND t.period_start ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+        AND t.period_start >= $2
+        AND t.period_start < (($3::date + 1)::text)
+      UNION ALL
+      SELECT t.id, t.client, t.account, t.transferred_amount, t.direction, t.amount,
+        (t.occurred_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date AS closing_date
+      FROM transfers t
+      WHERE t.source_key = $1
+        AND COALESCE(t.period_start, '') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+        AND t.occurred_at >= ($2::date::timestamp AT TIME ZONE 'America/Argentina/Buenos_Aires')
+        AND t.occurred_at < ((($3::date + 1)::timestamp) AT TIME ZONE 'America/Argentina/Buenos_Aires')
+    ), detailed_days AS MATERIALIZED (
+      SELECT DISTINCT account, closing_date
+      FROM weekly
+      WHERE id NOT LIKE 'invoice:%'
+    )
+    SELECT NULLIF(w.client, '') AS client, w.account,
+      COALESCE(SUM(COALESCE(w.transferred_amount, CASE WHEN w.direction = 'IN' THEN w.amount ELSE 0 END)), 0)::text AS transfer_amount
+    FROM weekly w
+    LEFT JOIN detailed_days detail ON detail.account = w.account AND detail.closing_date = w.closing_date
+    WHERE w.id NOT LIKE 'invoice:%' OR detail.account IS NULL
+    GROUP BY NULLIF(w.client, ''), w.account
+    HAVING SUM(COALESCE(w.transferred_amount, CASE WHEN w.direction = 'IN' THEN w.amount ELSE 0 END)) > 0
+    ORDER BY NULLIF(w.client, ''), w.account
   `, [sourceKey, from, to]);
   return result.rows.map((row) => ({ client: row.client ? String(row.client) : undefined, account: String(row.account), transferAmount: asNumber(row.transfer_amount) }));
 }

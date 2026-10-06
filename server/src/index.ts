@@ -242,24 +242,31 @@ function closureDefaults(): { biPrice: number; ratePercent: number } {
   return { biPrice: biPrice > 0 ? biPrice : 1600, ratePercent: ratePercent >= 0 && ratePercent <= 100 ? ratePercent : 1.11 };
 }
 
-function configuredWeeklyClient(account: string, sourceKey: ViewerKey, teams: DatabaseTeam[], current?: string): string | undefined {
+function legacyWeeklyClientMap(): Map<string, string> {
+  const map = new Map<string, string>();
+  try {
+    const parsed: unknown = JSON.parse(process.env.USER_MAP_JSON ?? '[]');
+    if (!Array.isArray(parsed)) return map;
+    for (const item of parsed) {
+      if (!isRaw(item) || !Array.isArray(item.accountNames)) continue;
+      const client = text(item, 'cliente');
+      if (!client) continue;
+      for (const candidate of item.accountNames) map.set(String(candidate).replace(/\s+/g, ' ').trim().toUpperCase(), client);
+    }
+  } catch { return map; }
+  return map;
+}
+
+function configuredWeeklyClient(account: string, sourceKey: ViewerKey, teams: DatabaseTeam[], legacyClients: Map<string, string>, current?: string): string | undefined {
   const savedTeam = teams.find((team) => team.sourceKey === sourceKey && team.accountNames.includes(account));
   if (savedTeam) return savedTeam.name;
   if (current?.trim()) return current.trim();
-  try {
-    const parsed: unknown = JSON.parse(process.env.USER_MAP_JSON ?? '[]');
-    if (!Array.isArray(parsed)) return undefined;
-    const normalized = account.replace(/\s+/g, ' ').trim().toUpperCase();
-    for (const item of parsed) {
-      if (!isRaw(item) || !Array.isArray(item.accountNames)) continue;
-      if (item.accountNames.some((candidate) => String(candidate).replace(/\s+/g, ' ').trim().toUpperCase() === normalized)) return text(item, 'cliente') || undefined;
-    }
-  } catch { return undefined; }
-  return undefined;
+  return legacyClients.get(account.replace(/\s+/g, ' ').trim().toUpperCase());
 }
 
 function applyWeeklyClientMap(rows: WeeklyClosureSourceRow[], sourceKey: ViewerKey, teams: DatabaseTeam[]): WeeklyClosureSourceRow[] {
-  return rows.map((row) => ({ ...row, client: configuredWeeklyClient(row.account, sourceKey, teams, row.client) }));
+  const legacyClients = legacyWeeklyClientMap();
+  return rows.map((row) => ({ ...row, client: configuredWeeklyClient(row.account, sourceKey, teams, legacyClients, row.client) }));
 }
 
 async function weeklyClosures(sourceKey: ViewerKey, weekEnding: string, biPrice: number, ratePercent: number, account = '') {

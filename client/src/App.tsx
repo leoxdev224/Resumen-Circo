@@ -1,20 +1,124 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { getAudit, getAuthStatus, getBilling, getConfig, getHealth, getSyncStatus, getViewers, importTransfers, login, logout, saveConfig, syncTransfers } from './api';
-import type { AccountSummary, AuditResponse, AuthStatus, BillingDay, Config, Summary, SyncStatus, Transfer, Viewer } from './types';
+import { createTeam, deleteTeam, getAccounts, getAudit, getAuthStatus, getBilling, getConfig, getHealth, getSyncStatus, getTeams, getViewers, getWeeklyClosures, importTransfers, login, logout, saveConfig, sendWeeklyClosure, syncTransfers, updateTeam } from './api';
+import type { AccountSummary, AuditResponse, AuthStatus, BillingDay, Config, Summary, SyncStatus, Team, Transfer, Viewer, WeeklyClosure, WeeklyClosuresResponse } from './types';
 
-type View = 'summary' | 'daily' | 'transactions' | 'commissions' | 'billing' | 'config';
+type View = 'summary' | 'daily' | 'transactions' | 'commissions' | 'billing' | 'weekly' | 'teams' | 'config';
 type Flow = { inbound: number; outbound: number };
 type CommissionRow = { account: string; count: number; inboundCount: number; outboundCount: number; summaryCount: number; inbound: number; outbound: number; payInVolume: number; payOutVolume: number; volume: number; walletFee: number; platformFee: number; payInFee: number; payOutFee: number; charged: number; expected: number; difference: number; effectiveRate: number };
 
 const money = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', maximumFractionDigits: 2 });
+const dollars = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const pct = new Intl.NumberFormat('es-AR', { style: 'percent', minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const emptySummary: Summary = { count: 0, inbound: 0, outbound: 0, net: 0, charged: 0, expected: 0, deviation: 0, accountCount: 0, clientCount: 0, accounts: [] };
-const defaultConfig: Config = { walletRate: .0102, capRates: { IN: .03, OUT: .002 }, contractedRates: { TRANSACTION: .0198, OUTBOUND: .002, C2C_INTERCOMPANY: .0288 }, accountRates: {} };
+const defaultConfig: Config = { walletRate: .0102, capRates: { IN: .03, OUT: .002 }, contractedRates: { TRANSACTION: .0198, OUTBOUND: .002, C2C_INTERCOMPANY: .0288 }, accountRates: {}, teams: [] };
 
 function format(value: number): string { return money.format(value || 0); }
 function todayIso(): string { const date = new Date(); return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`; }
 function formatRecordDate(value?: string): string { if (!value) return 'sin registros'; const [year, month, day] = value.split('-').map(Number); return Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day) ? new Intl.DateTimeFormat('es-AR', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(Date.UTC(year, month - 1, day))) : value; }
 function flow(transfer: Transfer): Flow { return { inbound: transfer.transferredAmount ?? (transfer.direction === 'IN' ? transfer.amount : 0), outbound: transfer.withdrawalAmount ?? (transfer.direction === 'OUT' ? transfer.amount : 0) }; }
+
+function latestCompletedThursday(): string {
+  const today = new Date();
+  const daysBack = (today.getDay() - 4 + 7) % 7 || 7;
+  const thursday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - daysBack);
+  return `${thursday.getFullYear()}-${String(thursday.getMonth() + 1).padStart(2, '0')}-${String(thursday.getDate()).padStart(2, '0')}`;
+}
+
+function latestThursdayOnOrBefore(value?: string): string {
+  if (!value) return latestCompletedThursday();
+  const [year, month, day] = value.slice(0, 10).split('-').map(Number);
+  const date = new Date(year, month - 1, day);
+  if (Number.isNaN(date.getTime())) return latestCompletedThursday();
+  const daysBack = (date.getDay() - 4 + 7) % 7;
+  date.setDate(date.getDate() - daysBack);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function parseLocaleNumber(value: string): number {
+  const normalized = value.trim().replace(/\s/g, '').replace(/\.(?=\d{3}(?:\D|$))/g, '').replace(',', '.');
+  return Number(normalized);
+}
+
+function shortRange(from: string, to: string): string { return `${shortDate(from)} al ${shortDate(to)}`; }
+
+function filteredClosures(report: WeeklyClosuresResponse | null, account: string): WeeklyClosure[] {
+  if (!report || !account) return report?.closures ?? [];
+  return report.closures.flatMap((closure) => {
+    const rows = closure.rows.filter((row) => row.account === account);
+    if (rows.length === 0) return [];
+    return [{ ...closure, rows, transferTotal: rows.reduce((sum, row) => sum + row.transferAmount, 0), totalUsd: rows.reduce((sum, row) => sum + row.totalUsd, 0) }];
+  });
+}
+
+function closurePlainMessage(closure: WeeklyClosure): string {
+  const lines = [`📊 Equipo ${closure.client}`, `💵 Precio BI: ${format(closure.biPrice)}`, `🗓 Semana: ${shortRange(closure.from, closure.to)}`, `📈 Porcentaje: ${closure.ratePercent.toLocaleString('es-AR')}%`];
+  closure.rows.forEach((row) => lines.push('', `👤 Titular: ${row.account}`, `↗️ Transferencia: ${format(row.transferAmount)}`, `💲 Total a cobrar en USD: ${dollars.format(row.totalUsd)}`));
+  if (closure.rows.length > 1) lines.push('', `✅ Total del equipo: ${dollars.format(closure.totalUsd)}`);
+  return lines.join('\n');
+}
+
+function closureCanvas(closure: WeeklyClosure): HTMLCanvasElement {
+  const width = 1500;
+  const rowHeight = 174;
+  const headerHeight = 190;
+  const tableHeaderHeight = 34;
+  const totalHeight = closure.rows.length > 1 ? 78 : 0;
+  const height = headerHeight + tableHeaderHeight + closure.rows.length * rowHeight + totalHeight + 48;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('No se pudo crear la imagen del cierre.');
+  context.fillStyle = '#302d3d';
+  context.fillRect(0, 0, width, height);
+  context.fillStyle = '#ffffff';
+  context.font = '700 52px Arial, sans-serif';
+  context.fillText(`Equipo ${closure.client}`, 56, 78);
+  context.textAlign = 'right';
+  context.fillText(`Precio BI ${money.format(closure.biPrice)}`, width - 56, 78);
+  context.font = '500 27px Arial, sans-serif';
+  context.fillStyle = '#d8d5e1';
+  context.fillText(`Semana ${shortRange(closure.from, closure.to)} · ${closure.ratePercent.toLocaleString('es-AR')}%`, width - 56, 132);
+  context.textAlign = 'left';
+  const fit = (value: string, maxWidth: number): string => { let text = value; while (text.length > 1 && context.measureText(text).width > maxWidth) text = `${text.slice(0, -2)}…`; return text; };
+  closure.rows.forEach((row, rowIndex) => {
+    const top = headerHeight + tableHeaderHeight + rowIndex * rowHeight;
+    context.fillStyle = rowIndex % 2 ? '#393646' : '#373442';
+    context.fillRect(44, top + 8, width - 88, rowHeight - 18);
+    context.strokeStyle = '#716c7e';
+    context.lineWidth = 2;
+    context.strokeRect(44, top + 8, width - 88, rowHeight - 18);
+    context.font = '700 20px Arial, sans-serif';
+    context.fillStyle = '#ccff52';
+    context.fillText(`RESUMEN SEMANAL · CAJA ${rowIndex + 1}`, 72, top + 45);
+    context.font = '700 29px Arial, sans-serif';
+    context.fillStyle = '#ffffff';
+    context.fillText(fit(row.account, 610), 72, top + 86);
+    const columns = [72, 650, 1040];
+    const labels = ['Transferencia', 'Total a cobrar en USD', 'Semana'];
+    const values = [money.format(row.transferAmount), dollars.format(row.totalUsd), shortRange(closure.from, closure.to)];
+    context.font = '500 18px Arial, sans-serif';
+    context.fillStyle = '#bdb8c8';
+    labels.forEach((label, index) => context.fillText(label, columns[index], top + 119));
+    context.font = '700 24px Arial, sans-serif';
+    context.fillStyle = '#ffffff';
+    values.forEach((value, index) => context.fillText(value, columns[index], top + 149));
+  });
+  if (closure.rows.length > 1) {
+    context.font = '700 27px Arial, sans-serif';
+    context.fillStyle = '#ccff52';
+    context.textAlign = 'right';
+    context.fillText(`Total del equipo: ${dollars.format(closure.totalUsd)}`, width - 56, height - 48);
+  }
+  return canvas;
+}
+
+function downloadClosureImage(closure: WeeklyClosure): void {
+  const link = document.createElement('a');
+  link.href = closureCanvas(closure).toDataURL('image/png');
+  link.download = `cierre-${closure.to}-${closure.client.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}.png`;
+  link.click();
+}
 
 function csvRows(text: string): Record<string, string>[] {
   const source = text.replace(/^\uFEFF/, '').trim();
@@ -220,19 +324,21 @@ export default function App() {
   return <>
     <header>
       <div className="brand"><b>C</b>circo<span>/audit</span></div>
-      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['commissions', 'Comisiones'], ['billing', 'Facturación'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>{label}</button>)}</nav>
+      <nav className="nav">{([['summary', 'Resumen'], ['daily', 'Diario'], ['transactions', 'Transacciones'], ['commissions', 'Comisiones'], ['billing', 'Facturación'], ['weekly', 'Cierres'], ['teams', 'Equipos'], ['config', 'Config']] as Array<[View, string]>).map(([key, label]) => <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>{label}</button>)}</nav>
       <div className="header-actions"><span className="user-pill">{auth.email}</span><button className="link" onClick={() => void signOut()}>Salir</button><div className={`status ${apiReady ? 'ready' : ''}`}><i /> {apiReady ? 'API lista' : 'Modo local'}</div></div>
     </header>
     <main>
       <section className="hero"><div><p className="eyebrow">CONTROL FINANCIERO</p><h1>Comisiones claras,<br /><em>desvíos visibles.</em></h1><p>Un resumen simple de lo entrante, lo saliente y lo cobrado de más.</p><label className="viewer-select">Visualizador<select value={sourceKey} disabled={busy} onChange={(event) => { setSourceKey(event.target.value); setAudit({ transfers: [], summary: emptySummary }); setBilling([]); setSyncStatus(null); setApiReady(false); setQuery(''); setNotice(''); }}>{viewers.map((viewer) => <option key={viewer.key} value={viewer.key}>{viewer.name} · {viewer.email}</option>)}</select></label><div className="notice sync-status" aria-live="polite">{syncStatus ? <><strong>Estado: {{ sin_sincronizar: 'Sin sincronizar', sincronizando: 'Sincronizando', pausado: 'Pausado', completo: 'Completo', error: 'Con error' }[syncStatus.status]}.</strong><span>{syncStatus.latestRecordDate ? `Último registro: ${formatRecordDate(syncStatus.latestRecordDate)}.` : 'Todavía no hay registros.'} {syncStatus.page > 0 ? `Página ${syncStatus.page}.` : ''} {syncStatus.checkpoint ? `Pendiente: ${syncStatus.checkpoint.from} al ${syncStatus.checkpoint.to}.` : ''}</span>{syncStatus.error && <span>{syncStatus.error}</span>}</> : <span>Consultando el estado…</span>}</div></div><div className="actions"><button className="primary" disabled={busy || !syncStatus || !apiReady || syncStatus.status === 'sincronizando'} onClick={() => void sync()}>{busy ? 'Sincronizando…' : 'Sincronizar API'}</button><label className="button">Importar CSV / JSON<input hidden type="file" accept=".csv,.json" onChange={upload} /></label></div></section>
-      <Filters from={from} to={to} query={query} onlyDeviation={onlyDeviation} setFrom={setFrom} setTo={setTo} setQuery={setQuery} setOnlyDeviation={setOnlyDeviation} apply={() => void load()} />
+      {view !== 'weekly' && view !== 'teams' && <Filters from={from} to={to} query={query} onlyDeviation={onlyDeviation} setFrom={setFrom} setTo={setTo} setQuery={setQuery} setOnlyDeviation={setOnlyDeviation} apply={() => void load()} />}
       {notice && <div className="notice">{notice}<button onClick={() => setNotice('')}>×</button></div>}
-      {view !== 'commissions' && <Metrics summary={audit.summary} />}
+      {view !== 'commissions' && view !== 'weekly' && view !== 'teams' && <Metrics summary={audit.summary} />}
       {view === 'summary' && <SummaryView summary={audit.summary} onExport={() => exportCsv(audit.transfers)} onConfig={() => setView('config')} onAccountSelect={selectAccount} config={config} />}
       {view === 'daily' && <DailyView rows={rows} />}
       {view === 'transactions' && <TransactionsView transfers={audit.transfers} onExport={() => exportCsv(audit.transfers)} />}
       {view === 'commissions' && <CommissionsView transfers={audit.transfers} from={from} to={to} />}
       {view === 'billing' && <BillingView rows={billing} from={from} to={to} />}
+      {view === 'weekly' && <WeeklyClosuresView sourceKey={sourceKey} latestRecordDate={syncStatus?.latestRecordDate} onNotice={setNotice} />}
+      {view === 'teams' && <TeamsView sourceKey={sourceKey} onNotice={setNotice} />}
       {view === 'config' && <ConfigView config={config} setConfig={setConfig} save={(nextConfig) => void updateRules(nextConfig)} busy={busy} />}
     </main>
   </>;
@@ -319,6 +425,122 @@ function AmountDetail({ amount, detail }: { amount: number; detail: string }) {
 function FeeDetail({ amount, volume, hasSummary }: { amount: number; volume: number; hasSummary: boolean }) {
   if (!volume) return <span className="amount-detail"><strong>—</strong><small>{hasSummary ? 'Sin desglose' : 'Sin movimientos'}</small></span>;
   return <span className="amount-detail"><strong>{format(amount)}</strong><small>{pct.format(feeRate(amount, volume))}{hasSummary ? ' · parcial' : ''}</small></span>;
+}
+
+function TeamsView({ sourceKey, onNotice }: { sourceKey: string; onNotice: (message: string) => void }) {
+  const [teams, setTeams] = useState<Team[]>([]);
+  const [accounts, setAccounts] = useState<string[]>([]);
+  const [selectedId, setSelectedId] = useState('new');
+  const [name, setName] = useState('');
+  const [selectedAccounts, setSelectedAccounts] = useState<string[]>([]);
+  const [working, setWorking] = useState(false);
+  const assignedTo = useMemo(() => new Map(teams.flatMap((team) => team.accountNames.map((account) => [account, team] as const))), [teams]);
+
+  async function loadTeams(preferredId = ''): Promise<void> {
+    try {
+      setWorking(true);
+      const [nextTeams, nextAccounts] = await Promise.all([getTeams(sourceKey), getAccounts(sourceKey)]);
+      setTeams(nextTeams);
+      setAccounts(nextAccounts);
+      const selected = nextTeams.find((team) => team.id === preferredId);
+      if (selected) { setSelectedId(selected.id); setName(selected.name); setSelectedAccounts(selected.accountNames); }
+      else { setSelectedId('new'); setName(''); setSelectedAccounts([]); }
+    } catch (error) { onNotice((error as Error).message); }
+    finally { setWorking(false); }
+  }
+
+  useEffect(() => { void loadTeams(); }, [sourceKey]);
+
+  function edit(team?: Team): void {
+    if (!team) { setSelectedId('new'); setName(''); setSelectedAccounts([]); return; }
+    setSelectedId(team.id); setName(team.name); setSelectedAccounts(team.accountNames);
+  }
+
+  function toggleAccount(account: string): void {
+    setSelectedAccounts((current) => current.includes(account) ? current.filter((item) => item !== account) : [...current, account]);
+  }
+
+  async function save(): Promise<void> {
+    if (!name.trim()) { onNotice('Escribí un nombre para el equipo.'); return; }
+    try {
+      setWorking(true);
+      const saved = selectedId === 'new' ? await createTeam(sourceKey, name.trim(), selectedAccounts) : await updateTeam(selectedId, sourceKey, name.trim(), selectedAccounts);
+      onNotice(`Equipo ${saved.name} guardado con ${saved.accountNames.length.toLocaleString('es-AR')} cajas.`);
+      await loadTeams(saved.id);
+    } catch (error) { onNotice((error as Error).message); }
+    finally { setWorking(false); }
+  }
+
+  async function remove(): Promise<void> {
+    const team = teams.find((item) => item.id === selectedId);
+    if (!team || !window.confirm(`¿Eliminar el equipo ${team.name}? Sus cajas quedarán sin equipo.`)) return;
+    try { setWorking(true); await deleteTeam(team.id, sourceKey); onNotice(`Equipo ${team.name} eliminado.`); await loadTeams(); }
+    catch (error) { onNotice((error as Error).message); }
+    finally { setWorking(false); }
+  }
+
+  const unassigned = accounts.filter((account) => !assignedTo.has(account)).length;
+  return <section className="teams-view">
+    <section className="panel teams-header"><div className="panel-head"><div><p className="eyebrow">ADMINISTRACIÓN</p><h2>Equipos y cajas</h2><small>Asigná cada cuenta sincronizada a un equipo. Los cierres usarán esta organización automáticamente.</small></div><button className="primary" onClick={() => edit()}>Nuevo equipo</button></div><div className="commission-context"><span>{teams.length.toLocaleString('es-AR')} equipos</span><span>{accounts.length.toLocaleString('es-AR')} cajas detectadas</span><span>{unassigned.toLocaleString('es-AR')} sin equipo</span></div></section>
+    <div className="teams-layout">
+      <aside className="panel team-list"><button className={selectedId === 'new' ? 'active' : ''} onClick={() => edit()}><strong>Nuevo equipo</strong><small>Crear y asignar cajas</small></button>{teams.map((team) => <button key={team.id} className={selectedId === team.id ? 'active' : ''} onClick={() => edit(team)}><strong>{team.name}</strong><small>{team.accountNames.length.toLocaleString('es-AR')} cajas</small></button>)}</aside>
+      <section className="panel team-editor"><div className="panel-head"><div><p className="eyebrow">{selectedId === 'new' ? 'NUEVO EQUIPO' : 'EDITAR EQUIPO'}</p><h2>{selectedId === 'new' ? 'Crear equipo' : name}</h2></div>{selectedId !== 'new' && <button className="link danger-link" disabled={working} onClick={() => void remove()}>Eliminar equipo</button>}</div><label className="team-name">Nombre del equipo<input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} placeholder="Ejemplo: Pedro" /></label><div className="account-picker"><div className="account-picker-head"><strong>Cuentas / cajas</strong><small>Una caja solo puede pertenecer a un equipo.</small></div>{accounts.length === 0 ? <p className="empty">Sincronizá la API para detectar las cajas disponibles.</p> : accounts.map((account) => { const owner = assignedTo.get(account); const disabled = Boolean(owner && owner.id !== selectedId); return <label className={`account-option ${disabled ? 'disabled' : ''}`} key={account}><input type="checkbox" checked={selectedAccounts.includes(account)} disabled={disabled || working} onChange={() => toggleAccount(account)} /><span>{account}</span>{owner && owner.id !== selectedId ? <small>{owner.name}</small> : selectedAccounts.includes(account) ? <small>En este equipo</small> : <small>Sin asignar</small>}</label>; })}</div><div className="actions right"><span className="selection-count">{selectedAccounts.length.toLocaleString('es-AR')} cajas seleccionadas</span><button className="primary" disabled={working} onClick={() => void save()}>{working ? 'Guardando…' : 'Guardar equipo'}</button></div></section>
+    </div>
+  </section>;
+}
+
+function WeeklyClosuresView({ sourceKey, latestRecordDate, onNotice }: { sourceKey: string; latestRecordDate?: string; onNotice: (message: string) => void }) {
+  const [weekEnding, setWeekEnding] = useState(() => latestThursdayOnOrBefore(latestRecordDate));
+  const [biPrice, setBiPrice] = useState('1600');
+  const [ratePercent, setRatePercent] = useState('1,11');
+  const [report, setReport] = useState<WeeklyClosuresResponse | null>(null);
+  const [selectedAccount, setSelectedAccount] = useState('');
+  const [working, setWorking] = useState(false);
+  const accounts = useMemo(() => [...new Set(report?.closures.flatMap((closure) => closure.rows.map((row) => row.account)) ?? [])].sort((left, right) => left.localeCompare(right, 'es-AR')), [report]);
+  const visibleClosures = useMemo(() => filteredClosures(report, selectedAccount), [report, selectedAccount]);
+
+  async function generate(): Promise<void> {
+    const price = parseLocaleNumber(biPrice);
+    const rate = parseLocaleNumber(ratePercent);
+    if (!Number.isFinite(price) || price <= 0) { onNotice('El precio BI debe ser mayor a cero.'); return; }
+    if (!Number.isFinite(rate) || rate < 0 || rate > 100) { onNotice('El porcentaje debe estar entre 0 y 100.'); return; }
+    try { setWorking(true); setSelectedAccount(''); setReport(await getWeeklyClosures(sourceKey, weekEnding, price, rate)); }
+    catch (error) { onNotice((error as Error).message); }
+    finally { setWorking(false); }
+  }
+
+  useEffect(() => { setWeekEnding(latestThursdayOnOrBefore(latestRecordDate)); setSelectedAccount(''); setReport(null); }, [sourceKey, latestRecordDate]);
+
+  async function copyMessage(closure: WeeklyClosure): Promise<void> {
+    await navigator.clipboard.writeText(closurePlainMessage(closure));
+    onNotice(`Mensaje de ${closure.client} copiado.`);
+  }
+
+  async function send(client?: string, mode: 'text' | 'photo' = 'text', closure?: WeeklyClosure): Promise<void> {
+    if (!report) return;
+    try {
+      setWorking(true);
+      const imageDataUrl = mode === 'photo' && closure ? closureCanvas(closure).toDataURL('image/png') : undefined;
+      const result = await sendWeeklyClosure({ sourceKey, weekEnding: report.to, biPrice: report.biPrice, ratePercent: report.ratePercent, client, account: selectedAccount || undefined, mode, imageDataUrl });
+      onNotice(`${result.sent} cierre${result.sent === 1 ? '' : 's'} enviado${result.sent === 1 ? '' : 's'} a Telegram como ${mode === 'photo' ? 'imagen' : 'mensaje'}.`);
+    } catch (error) { onNotice((error as Error).message); }
+    finally { setWorking(false); }
+  }
+
+  return <section className="weekly-view">
+    <section className="panel weekly-controls">
+      <div className="panel-head"><div><p className="eyebrow">CIERRES SEMANALES</p><h2>De viernes a jueves, por equipo</h2><small>Transferencia × porcentaje ÷ precio BI = total a cobrar en USD.</small></div>{visibleClosures.length ? <button className="primary" disabled={working || !report?.telegramConfigured} onClick={() => void send()}>{report?.telegramConfigured ? (selectedAccount ? 'Enviar esta caja por Telegram' : 'Enviar todos por Telegram') : 'Telegram sin configurar'}</button> : null}</div>
+      <div className="settings closure-settings"><label>Jueves de cierre<input type="date" value={weekEnding} onChange={(event) => { setWeekEnding(event.target.value); setReport(null); }} /></label><label>Precio BI<input inputMode="decimal" value={biPrice} onChange={(event) => { setBiPrice(event.target.value); setReport(null); }} /></label><label>Porcentaje a cobrar<input inputMode="decimal" value={ratePercent} onChange={(event) => { setRatePercent(event.target.value); setReport(null); }} /></label><button className="primary" disabled={working} onClick={() => void generate()}>{working ? 'Generando…' : 'Generar registro semanal'}</button></div>
+      {report ? <><label className="closure-account-filter">Caja<select value={selectedAccount} onChange={(event) => setSelectedAccount(event.target.value)}><option value="">Todas las cajas</option>{accounts.map((account) => <option key={account} value={account}>{account}</option>)}</select></label><div className="commission-context"><span>Semana: {shortRange(report.from, report.to)}</span><span>{visibleClosures.length.toLocaleString('es-AR')} equipos</span><span>{visibleClosures.reduce((sum, closure) => sum + closure.rows.length, 0).toLocaleString('es-AR')} cajas</span><span>Generado: {new Date(report.generatedAt).toLocaleString('es-AR')}</span></div></> : <p className="closure-help">Después de sincronizar la API, elegí el jueves y generá el registro. No se recalcula automáticamente.</p>}
+    </section>
+    {visibleClosures.some((closure) => closure.client === 'Sin equipo asignado') && <div className="notice closure-warning">Hay cajas sin equipo. Abrí la sección <strong>Equipos</strong> y asignalas antes de enviar el cierre.</div>}
+    {report && visibleClosures.length === 0 && <section className="panel empty">No hay transferencias para la semana o caja seleccionada.</section>}
+    <div className="closure-grid">{visibleClosures.map((closure) => <article className="panel closure-card" key={closure.client}>
+      <div className="closure-title"><div><p className="eyebrow">EQUIPO</p><h2>{closure.client}</h2></div><div><p className="eyebrow">PRECIO BI</p><strong>{format(closure.biPrice)}</strong></div></div>
+      <div className="scroll"><table className="closure-table"><thead><tr><th>Titular</th><th>Transferencia</th><th>Total a cobrar en USD</th><th>Semana</th></tr></thead><tbody>{closure.rows.map((row) => <tr key={row.account}><td><strong>{row.account}</strong></td><td>{format(row.transferAmount)}</td><td>{dollars.format(row.totalUsd)}</td><td>{shortRange(closure.from, closure.to)}</td></tr>)}</tbody><tfoot><tr><th>Total</th><th>{format(closure.transferTotal)}</th><th>{dollars.format(closure.totalUsd)}</th><th>{closure.ratePercent.toLocaleString('es-AR')}%</th></tr></tfoot></table></div>
+      <div className="actions closure-actions"><button className="link" onClick={() => void copyMessage(closure)}>Copiar mensaje</button><button className="link" onClick={() => downloadClosureImage(closure)}>Descargar PNG</button><button className="button" disabled={working || !report?.telegramConfigured} onClick={() => void send(closure.client)}>Enviar mensaje</button><button className="primary" disabled={working || !report?.telegramConfigured} onClick={() => void send(closure.client, 'photo', closure)}>Enviar foto</button></div>
+    </article>)}</div>
+  </section>;
 }
 
 function ConfigView({ config, setConfig, save, busy }: { config: Config; setConfig: (value: Config) => void; save: (value: Config) => void; busy: boolean }) {

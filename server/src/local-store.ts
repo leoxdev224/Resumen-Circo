@@ -63,7 +63,16 @@ export class LocalAuditStore {
       if (!this.transfers.has(key)) inserted += 1;
       this.transfers.set(key, transfer);
     }
-    if (mutation.config !== undefined) this.config = mutation.config;
+    if (mutation.config !== undefined) {
+      const saved = mutation.config;
+      this.config = {
+        ...this.defaultConfig, ...saved,
+        capRates: { ...this.defaultConfig.capRates, ...saved.capRates },
+        contractedRates: { ...this.defaultConfig.contractedRates, ...saved.contractedRates },
+        accountRates: saved.accountRates ?? {},
+        teams: Array.isArray(saved.teams) ? saved.teams : [],
+      };
+    }
     const sourceKey = mutation.sourceKey ?? 'martin';
     if (mutation.syncCheckpoint !== undefined || mutation.syncStatus !== undefined || mutation.syncPage !== undefined || mutation.syncError !== undefined) {
       const current = this.syncStates[sourceKey] ?? { hasTransfers: false, status: mutation.syncCheckpoint ? 'pausado' : 'sin_sincronizar', page: 0 };
@@ -95,6 +104,7 @@ export class LocalAuditStore {
         capRates: { ...this.config.capRates, ...saved?.capRates },
         contractedRates: { ...this.config.contractedRates, ...saved?.contractedRates },
         accountRates: saved?.accountRates ?? {},
+        teams: Array.isArray(saved?.teams) ? saved.teams : [],
       } });
     }
 

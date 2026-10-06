@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict';
+import { scryptSync } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+
+test('a team created from synchronized accounts groups the weekly closure', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'circo-teams-api-test-'));
+  t.after(async () => {
+    assert.equal(resolve(directory, '..'), resolve(tmpdir()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const password = 'test-password';
+  const salt = 'test-salt';
+  process.env.VERCEL = '1';
+  process.env.DATABASE_URL = '';
+  process.env.AUDIT_STORE_PATH = join(directory, 'audit-store.json');
+  process.env.ADMIN_EMAIL = 'test@example.com';
+  process.env.ADMIN_PASSWORD_HASH = `scrypt$${salt}$${scryptSync(password, salt, 64).toString('hex')}`;
+  const { default: app } = await import('../dist/index.js');
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => new Promise((done) => server.close(done)));
+  await new Promise((done) => server.once('listening', done));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const base = `http://127.0.0.1:${address.port}`;
+  const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'test@example.com', password }) });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get('set-cookie')?.split(';')[0];
+  assert.ok(cookie);
+  const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+  const imported = await fetch(`${base}/api/transfers/import`, { method: 'POST', headers, body: JSON.stringify({ sourceKey: 'martin', transfers: [{ id: 'box-one', occurredAt: '2026-09-04T12:00:00.000Z', account: 'CAJA 1', direction: 'IN', type: 'TRANSACTION', amount: 1_148_806.02 }] }) });
+  assert.equal(imported.status, 201);
+  const created = await fetch(`${base}/api/teams`, { method: 'POST', headers, body: JSON.stringify({ sourceKey: 'martin', name: 'Pedro', accountNames: ['CAJA 1'] }) });
+  assert.equal(created.status, 201);
+  const team = await created.json();
+  assert.equal(team.name, 'Pedro');
+  const closure = await fetch(`${base}/api/weekly-closures?sourceKey=martin&weekEnding=2026-09-10&biPrice=1600&ratePercent=1.11`, { headers });
+  assert.equal(closure.status, 200);
+  const report = await closure.json();
+  assert.equal(report.closures[0].client, 'Pedro');
+  assert.equal(report.closures[0].rows[0].account, 'CAJA 1');
+  assert.equal(report.closures[0].rows[0].totalUsd, 7.97);
+});

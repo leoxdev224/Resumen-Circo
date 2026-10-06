@@ -5,6 +5,14 @@ export interface DatabaseConfig {
   capRates: { IN: number; OUT: number };
   contractedRates: { TRANSACTION: number; OUTBOUND: number; C2C_INTERCOMPANY: number };
   accountRates: Record<string, Partial<Record<'TRANSACTION' | 'OUTBOUND' | 'C2C_INTERCOMPANY', number>>>;
+  teams: DatabaseTeam[];
+}
+
+export interface DatabaseTeam {
+  id: string;
+  sourceKey: string;
+  name: string;
+  accountNames: string[];
 }
 
 export interface DatabaseTransfer {
@@ -102,10 +110,12 @@ async function ensureSchema(): Promise<void> {
         contracted_outbound NUMERIC NOT NULL,
         contracted_c2c NUMERIC NOT NULL,
         account_rates JSONB NOT NULL DEFAULT '{}'::jsonb,
+        teams JSONB NOT NULL DEFAULT '[]'::jsonb,
         sync_state JSONB NOT NULL DEFAULT '{}'::jsonb,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE audit_config ADD COLUMN IF NOT EXISTS sync_state JSONB NOT NULL DEFAULT '{}'::jsonb;
+      ALTER TABLE audit_config ADD COLUMN IF NOT EXISTS teams JSONB NOT NULL DEFAULT '[]'::jsonb;
       CREATE TABLE IF NOT EXISTS transfers (
         id TEXT PRIMARY KEY,
         occurred_at TIMESTAMPTZ NOT NULL,
@@ -233,6 +243,7 @@ export async function readDatabaseStore(defaultConfig: DatabaseConfig): Promise<
     capRates: { IN: asNumber(row.cap_in), OUT: asNumber(row.cap_out) },
     contractedRates: { TRANSACTION: asNumber(row.contracted_transaction), OUTBOUND: asNumber(row.contracted_outbound), C2C_INTERCOMPANY: asNumber(row.contracted_c2c) },
     accountRates: row.account_rates ?? {},
+    teams: Array.isArray(row.teams) ? row.teams : [],
   } : defaultConfig;
   const checkpoint = row?.sync_state;
   const syncCheckpoint = checkpoint && typeof checkpoint === 'object' && typeof checkpoint.cursor === 'string' && typeof checkpoint.from === 'string' && typeof checkpoint.to === 'string' && typeof checkpoint.page === 'number' && typeof checkpoint.updatedAt === 'string' ? checkpoint as DatabaseSyncCheckpoint : undefined;
@@ -249,6 +260,7 @@ export async function readDatabaseConfig(defaultConfig: DatabaseConfig): Promise
     capRates: { IN: asNumber(row.cap_in), OUT: asNumber(row.cap_out) },
     contractedRates: { TRANSACTION: asNumber(row.contracted_transaction), OUTBOUND: asNumber(row.contracted_outbound), C2C_INTERCOMPANY: asNumber(row.contracted_c2c) },
     accountRates: row.account_rates ?? {},
+    teams: Array.isArray(row.teams) ? row.teams : [],
   } : defaultConfig;
 }
 
@@ -291,6 +303,12 @@ export interface DatabaseBillingDay {
   platformFee: number;
   globalFee: number;
   count: number;
+}
+
+export interface DatabaseWeeklyClosureRow {
+  client?: string;
+  account: string;
+  transferAmount: number;
 }
 
 function buildTransferWhere(query: DatabaseTransferQuery): { where: string; values: unknown[]; parameter: (value: unknown) => string } {
@@ -389,6 +407,45 @@ export async function readDatabaseViewerBilling(sourceKey: string, from: string,
   }));
 }
 
+/** Weekly Friday-through-Thursday inbound totals, grouped before leaving PostgreSQL. */
+export async function readDatabaseWeeklyClosureRows(sourceKey: string, from: string, to: string): Promise<DatabaseWeeklyClosureRow[]> {
+  const database = getPool();
+  await ensureSchema();
+  const closingDate = (alias: string): string => `COALESCE(
+    CASE WHEN ${alias}.period_start ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN SUBSTRING(${alias}.period_start FROM 1 FOR 10)::date END,
+    (${alias}.occurred_at AT TIME ZONE 'America/Argentina/Buenos_Aires')::date
+  )`;
+  const transferClosingDate = closingDate('t');
+  const detailClosingDate = closingDate('detail');
+  const result = await database.query(`
+    SELECT NULLIF(t.client, '') AS client, t.account,
+      COALESCE(SUM(COALESCE(t.transferred_amount, CASE WHEN t.direction = 'IN' THEN t.amount ELSE 0 END)), 0)::text AS transfer_amount
+    FROM transfers t
+    WHERE t.source_key = $1
+      AND ${transferClosingDate} BETWEEN $2::date AND $3::date
+      AND (
+        t.id NOT LIKE 'invoice:%'
+        OR NOT EXISTS (
+          SELECT 1 FROM transfers detail
+          WHERE detail.source_key = t.source_key AND detail.account = t.account
+            AND detail.id NOT LIKE 'invoice:%'
+            AND ${detailClosingDate} = ${transferClosingDate}
+        )
+      )
+    GROUP BY NULLIF(t.client, ''), t.account
+    HAVING SUM(COALESCE(t.transferred_amount, CASE WHEN t.direction = 'IN' THEN t.amount ELSE 0 END)) > 0
+    ORDER BY NULLIF(t.client, ''), t.account
+  `, [sourceKey, from, to]);
+  return result.rows.map((row) => ({ client: row.client ? String(row.client) : undefined, account: String(row.account), transferAmount: asNumber(row.transfer_amount) }));
+}
+
+export async function readDatabaseAccounts(sourceKey: string): Promise<string[]> {
+  const database = getPool();
+  await ensureSchema();
+  const result = await database.query<{ account: string }>('SELECT DISTINCT account FROM transfers WHERE source_key = $1 AND account <> \'\' ORDER BY account', [sourceKey]);
+  return result.rows.map((row) => String(row.account));
+}
+
 function parseSyncCheckpoint(value: unknown): DatabaseSyncCheckpoint | undefined {
   return value && typeof value === 'object' && typeof (value as Record<string, unknown>).cursor === 'string'
     && typeof (value as Record<string, unknown>).from === 'string' && typeof (value as Record<string, unknown>).to === 'string'
@@ -447,10 +504,10 @@ export async function writeDatabaseMutation(mutation: DatabaseMutation, defaultC
     // This row is also the writer lock, including when there is no configuration change.
     // Initializing it must never overwrite a previously saved configuration.
     await client.query(`
-      INSERT INTO audit_config (id, wallet_rate, cap_in, cap_out, contracted_transaction, contracted_outbound, contracted_c2c, account_rates)
-      VALUES ('default', $1, $2, $3, $4, $5, $6, $7)
+      INSERT INTO audit_config (id, wallet_rate, cap_in, cap_out, contracted_transaction, contracted_outbound, contracted_c2c, account_rates, teams)
+      VALUES ('default', $1, $2, $3, $4, $5, $6, $7, $8)
       ON CONFLICT (id) DO NOTHING
-    `, [defaultConfig.walletRate, defaultConfig.capRates.IN, defaultConfig.capRates.OUT, defaultConfig.contractedRates.TRANSACTION, defaultConfig.contractedRates.OUTBOUND, defaultConfig.contractedRates.C2C_INTERCOMPANY, defaultConfig.accountRates]);
+    `, [defaultConfig.walletRate, defaultConfig.capRates.IN, defaultConfig.capRates.OUT, defaultConfig.contractedRates.TRANSACTION, defaultConfig.contractedRates.OUTBOUND, defaultConfig.contractedRates.C2C_INTERCOMPANY, defaultConfig.accountRates, JSON.stringify(defaultConfig.teams)]);
     await client.query("SELECT id FROM audit_config WHERE id = 'default' FOR UPDATE");
 
     for (let offset = 0; offset < transfers.length; offset += 500) {
@@ -514,9 +571,9 @@ export async function writeDatabaseMutation(mutation: DatabaseMutation, defaultC
       await client.query(`
         UPDATE audit_config SET wallet_rate = $1, cap_in = $2, cap_out = $3,
           contracted_transaction = $4, contracted_outbound = $5, contracted_c2c = $6,
-          account_rates = $7, updated_at = NOW()
+          account_rates = $7, teams = $8, updated_at = NOW()
         WHERE id = 'default'
-      `, [config.walletRate, config.capRates.IN, config.capRates.OUT, config.contractedRates.TRANSACTION, config.contractedRates.OUTBOUND, config.contractedRates.C2C_INTERCOMPANY, config.accountRates]);
+      `, [config.walletRate, config.capRates.IN, config.capRates.OUT, config.contractedRates.TRANSACTION, config.contractedRates.OUTBOUND, config.contractedRates.C2C_INTERCOMPANY, config.accountRates, JSON.stringify(config.teams)]);
     }
     if (mutation.syncCheckpoint !== undefined || mutation.syncStatus !== undefined || mutation.syncPage !== undefined || mutation.syncError !== undefined) {
       await client.query('INSERT INTO viewer_sync_state (source_key) VALUES ($1) ON CONFLICT (source_key) DO NOTHING', [sourceKey]);

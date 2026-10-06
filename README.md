@@ -164,3 +164,31 @@ $env:USER_MAP_JSON = '[{"cliente":"Titan","sheetName":"Dev pau titan","accountNa
 La factura real es la fuente de verdad del costo HG: `platformFeeRows` se guarda como fee de billetera, `accountFeeRows` como fee de plataforma y la suma de ambos como fee global. Las filas conservan `invoiceId`, período, transferencias, retiros, volumen y porcentaje efectivo para las siguientes etapas de auditoría.
 
 Los movimientos y reglas locales se guardan en `server/data/audit-store.json`, que está excluido de Git.
+
+## Cierres semanales y Telegram
+
+La sección **Cierres** genera el registro únicamente cuando se pulsa **Generar registro semanal**. El flujo previsto es: sincronizar la API, elegir el jueves de cierre y generar el registro. El período siempre abarca desde el viernes anterior hasta ese jueves; no se recalcula solo si luego cambian los movimientos. Después de generarlo, el selector **Caja** permite mostrar y enviar todas las cajas o una sola.
+
+Cada cierre agrupa las cajas según los equipos creados en la sección **Equipos**, suma las transferencias y calcula `transferencia × porcentaje ÷ precio BI`. El precio BI y el porcentaje son editables en pantalla; sus valores iniciales pueden configurarse con:
+
+```text
+WEEKLY_CLOSURE_BI_PRICE=1600
+WEEKLY_CLOSURE_RATE_PERCENT=1.11
+```
+
+Después de sincronizar, abrí **Equipos**, creá un equipo y marcá sus cajas. Una caja solo puede pertenecer a un equipo dentro del mismo visualizador. Los equipos se guardan en la misma configuración persistente de la aplicación, tanto con PostgreSQL como en el almacenamiento local.
+
+`USER_MAP_JSON` continúa admitido únicamente como compatibilidad con instalaciones anteriores. Las asignaciones creadas desde la interfaz tienen prioridad:
+
+```text
+USER_MAP_JSON=[{"cliente":"Pedro","accountNames":["BOCAYA SUC 11","OTRO TITULAR"]}]
+```
+
+El cierre se puede copiar como texto, descargar como PNG o enviar como mensaje/foto con un bot de Telegram. En el PNG, cada caja se presenta como un bloque de resumen semanal independiente. El token queda solo en el servidor:
+
+```text
+TELEGRAM_BOT_TOKEN=<token-entregado-por-BotFather>
+TELEGRAM_CHAT_ID=<id-del-chat-grupo-o-canal>
+```
+
+Agregá el bot al chat de destino y dale permiso para publicar. Si esas dos variables no están configuradas, la generación, copia y descarga siguen disponibles, pero los botones de envío quedan desactivados.

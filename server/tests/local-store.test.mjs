@@ -10,6 +10,7 @@ const defaultConfig = {
   capRates: { IN: 2, OUT: 3 },
   contractedRates: { TRANSACTION: 4, OUTBOUND: 5, C2C_INTERCOMPANY: 6 },
   accountRates: {},
+  teams: [],
 };
 
 function transfer(id, extra = {}) {
@@ -160,6 +161,15 @@ test('config changes and unrelated imports retain the resumable sync checkpoint'
   assert.deepEqual(state.config, config);
   assert.deepEqual(state.syncCheckpoint, checkpoint(5));
   assert.equal(state.transfers.length, 2);
+});
+
+test('team and account assignments survive a local-store restart', async (t) => {
+  const f = await fixture(t);
+  const team = { id: 'team-pedro', sourceKey: 'martin', name: 'Pedro', accountNames: ['CAJA 1', 'CAJA 2'] };
+  const store = f.open();
+  await store.mutate({ config: { ...defaultConfig, teams: [team] } });
+  const reopened = await f.open().read();
+  assert.deepEqual(reopened.config.teams, [team]);
 });
 
 test('a completed synchronization clears only its checkpoint and stays cleared after restart', async (t) => {

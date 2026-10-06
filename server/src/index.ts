@@ -3,21 +3,23 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import express, { type Request, type Response } from 'express';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDatabaseConfigured, readDatabaseAuditSummary, readDatabaseBootstrapState, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, readDatabaseViewerBilling, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint, type DatabaseSyncState } from './db.js';
+import { isDatabaseConfigured, readDatabaseAccounts, readDatabaseAuditSummary, readDatabaseBootstrapState, readDatabaseConfig, readDatabaseStore, readDatabaseSyncState, readDatabaseTransfers, readDatabaseViewerBilling, readDatabaseWeeklyClosureRows, writeDatabaseMutation, writeDatabaseStore, type DatabaseMutation, type DatabaseSyncCheckpoint, type DatabaseSyncState, type DatabaseTeam } from './db.js';
 import { LocalAuditStore } from './local-store.js';
 import { syncHgTransactionPages } from './hg.js';
 import { getViewer, publicViewers, viewerToken, type ViewerKey } from './viewers.js';
+import { buildWeeklyClosures, sourceRowsFromTransfers, weekLabel, weeklyRange, type WeeklyClosureSourceRow } from './weekly-closures.js';
 
 type Direction = 'IN' | 'OUT';
 type FeeType = 'TRANSACTION' | 'OUTBOUND' | 'C2C_INTERCOMPANY';
 type NumberMap = Record<string, number>;
 
-interface AuditConfig { walletRate: number; capRates: Record<Direction, number>; contractedRates: Record<FeeType, number>; accountRates: Record<string, Partial<Record<FeeType, number>>>; }
+interface AuditConfig { walletRate: number; capRates: Record<Direction, number>; contractedRates: Record<FeeType, number>; accountRates: Record<string, Partial<Record<FeeType, number>>>; teams: DatabaseTeam[]; }
 interface Transfer { id: string; sourceKey?: string; occurredAt: string; account: string; counterparty: string; client?: string; direction: Direction; type: FeeType; amount: number; platformFee: number; networkFee: number; globalFee: number; reference: string; status: string; source: string; invoiceId?: string; periodStart?: string; periodEnd?: string; transferredAmount?: number; withdrawalAmount?: number; volume?: number; effectiveFeeRate?: number; raw?: Raw; }
 interface AuditTransfer extends Transfer { contractedRate: number; capRate: number; platformRate: number; globalRate: number; expectedPlatformFee: number; expectedGlobalFee: number; platformDeviation: number; deviation: number; }
 interface Store { config: AuditConfig; transfers: Transfer[]; syncCheckpoint?: DatabaseSyncCheckpoint; }
 type Raw = Record<string, unknown>;
 type Session = { email: string; expiresAt: number };
+class InputError extends Error {}
 
 const here = dirname(fileURLToPath(import.meta.url));
 loadDotenv({ path: resolve(here, '../../.env') });
@@ -28,10 +30,12 @@ const port = Number(process.env.PORT ?? 3100);
 const adminEmail = (process.env.ADMIN_EMAIL ?? 'adminhg@circo').trim().toLowerCase();
 const adminPasswordHash = (process.env.ADMIN_PASSWORD_HASH ?? '').trim();
 const hgWebhookSecret = (process.env.HG_WEBHOOK_SECRET ?? '').trim();
+const telegramBotToken = (process.env.TELEGRAM_BOT_TOKEN ?? '').trim();
+const telegramChatId = (process.env.TELEGRAM_CHAT_ID ?? '').trim();
 const sessionCookie = 'circo_session';
 const sessionDurationMs = 8 * 60 * 60 * 1000;
 const sessions = new Map<string, Session>();
-const emptyStore: Store = { config: { walletRate: 0.0102, capRates: { IN: 0.03, OUT: 0.002 }, contractedRates: { TRANSACTION: 0.0198, OUTBOUND: 0.002, C2C_INTERCOMPANY: 0.0288 }, accountRates: {} }, transfers: [] };
+const emptyStore: Store = { config: { walletRate: 0.0102, capRates: { IN: 0.03, OUT: 0.002 }, contractedRates: { TRANSACTION: 0.0198, OUTBOUND: 0.002, C2C_INTERCOMPANY: 0.0288 }, accountRates: {}, teams: [] }, transfers: [] };
 const localStore = new LocalAuditStore(STORE_PATH, emptyStore.config);
 let databaseReady: Promise<void> | undefined;
 let writeQueue: Promise<unknown> = Promise.resolve();
@@ -228,18 +232,180 @@ app.post('/api/auth/login', (req, res) => { const email = String(req.body?.email
 app.post('/api/auth/logout', (req, res) => { const token = cookieValue(req, sessionCookie); if (token) sessions.delete(token); res.clearCookie(sessionCookie, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/' }); res.json({ configured: Boolean(adminPasswordHash), authenticated: false, email: null }); });
 function requestedViewer(value: unknown): ViewerKey | undefined { return getViewer(value)?.key; }
 function validDate(value: unknown): value is string { return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)); }
-function redactTokens(value: string): string { return (['martin', 'recash', 'gestionusdt'] as ViewerKey[]).map(viewerToken).filter(Boolean).reduce((text, token) => text.replaceAll(token, '[redactado]'), value); }
+function redactTokens(value: string): string { return [...(['martin', 'recash', 'gestionusdt'] as ViewerKey[]).map(viewerToken), telegramBotToken].filter(Boolean).reduce((message, token) => message.replaceAll(token, '[redactado]'), value); }
+
+function closureDefaults(): { biPrice: number; ratePercent: number } {
+  const biPrice = asNumber(process.env.WEEKLY_CLOSURE_BI_PRICE ?? 1600);
+  const ratePercent = asNumber(process.env.WEEKLY_CLOSURE_RATE_PERCENT ?? 1.11);
+  return { biPrice: biPrice > 0 ? biPrice : 1600, ratePercent: ratePercent >= 0 && ratePercent <= 100 ? ratePercent : 1.11 };
+}
+
+function configuredWeeklyClient(account: string, sourceKey: ViewerKey, teams: DatabaseTeam[], current?: string): string | undefined {
+  const savedTeam = teams.find((team) => team.sourceKey === sourceKey && team.accountNames.includes(account));
+  if (savedTeam) return savedTeam.name;
+  if (current?.trim()) return current.trim();
+  try {
+    const parsed: unknown = JSON.parse(process.env.USER_MAP_JSON ?? '[]');
+    if (!Array.isArray(parsed)) return undefined;
+    const normalized = account.replace(/\s+/g, ' ').trim().toUpperCase();
+    for (const item of parsed) {
+      if (!isRaw(item) || !Array.isArray(item.accountNames)) continue;
+      if (item.accountNames.some((candidate) => String(candidate).replace(/\s+/g, ' ').trim().toUpperCase() === normalized)) return text(item, 'cliente') || undefined;
+    }
+  } catch { return undefined; }
+  return undefined;
+}
+
+function applyWeeklyClientMap(rows: WeeklyClosureSourceRow[], sourceKey: ViewerKey, teams: DatabaseTeam[]): WeeklyClosureSourceRow[] {
+  return rows.map((row) => ({ ...row, client: configuredWeeklyClient(row.account, sourceKey, teams, row.client) }));
+}
+
+async function weeklyClosures(sourceKey: ViewerKey, weekEnding: string, biPrice: number, ratePercent: number, account = '') {
+  const range = weeklyRange(weekEnding);
+  let rows: WeeklyClosureSourceRow[];
+  if (isDatabaseConfigured()) rows = await readDatabaseWeeklyClosureRows(sourceKey, range.from, range.to);
+  else rows = sourceRowsFromTransfers((await readStore()).transfers.filter((transfer) => (transfer.sourceKey ?? 'martin') === sourceKey), range.from, range.to);
+  if (account) rows = rows.filter((row) => row.account === account);
+  const config = await readConfig();
+  return { ...range, biPrice, ratePercent, generatedAt: new Date().toISOString(), telegramConfigured: Boolean(telegramBotToken && telegramChatId), closures: buildWeeklyClosures(applyWeeklyClientMap(rows, sourceKey, config.teams), { ...range, biPrice, ratePercent }) };
+}
+
+async function callTelegram(method: 'sendMessage' | 'sendPhoto', body: Record<string, unknown> | FormData): Promise<void> {
+  if (!telegramBotToken || !telegramChatId) throw new Error('Falta configurar TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID.');
+  const response = await fetch(`https://api.telegram.org/bot${telegramBotToken}/${method}`, body instanceof FormData ? { method: 'POST', body } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  let payload: unknown;
+  try { payload = await response.json(); } catch { payload = undefined; }
+  const description = isRaw(payload) ? text(payload, 'description') : '';
+  if (!response.ok || (isRaw(payload) && payload.ok !== true)) throw new Error(description || `Telegram respondió HTTP ${response.status}.`);
+}
+
+async function sendTelegramText(message: string): Promise<number> {
+  if (message.length > 4096) throw new Error('El cierre supera el límite de 4096 caracteres de Telegram. Enviá la versión en imagen.');
+  await callTelegram('sendMessage', { chat_id: telegramChatId, text: message, parse_mode: 'HTML' });
+  return 1;
+}
+
+async function accountsForViewer(sourceKey: ViewerKey): Promise<string[]> {
+  if (isDatabaseConfigured()) return readDatabaseAccounts(sourceKey);
+  const store = await readStore();
+  return [...new Set(store.transfers.filter((transfer) => (transfer.sourceKey ?? 'martin') === sourceKey).map((transfer) => transfer.account.trim()).filter(Boolean))].sort((left, right) => left.localeCompare(right, 'es-AR'));
+}
+
+function teamsForViewer(config: AuditConfig, sourceKey: ViewerKey): DatabaseTeam[] {
+  return config.teams.filter((team) => team.sourceKey === sourceKey).sort((left, right) => left.name.localeCompare(right.name, 'es-AR'));
+}
+
+async function teamFromRequest(sourceKey: ViewerKey, body: unknown, currentTeams: DatabaseTeam[], editingId?: string): Promise<Omit<DatabaseTeam, 'id'>> {
+  const input = isRaw(body) ? body : {};
+  const name = String(input.name ?? '').replace(/\s+/g, ' ').trim();
+  const accountNames = [...new Set((Array.isArray(input.accountNames) ? input.accountNames : []).map((account) => String(account).trim()).filter(Boolean))];
+  if (!name || name.length > 80) throw new InputError('El nombre del equipo es obligatorio y puede tener hasta 80 caracteres.');
+  if (currentTeams.some((team) => team.id !== editingId && team.sourceKey === sourceKey && team.name.toLocaleLowerCase('es-AR') === name.toLocaleLowerCase('es-AR'))) throw new InputError('Ya existe un equipo con ese nombre.');
+  const available = new Set(await accountsForViewer(sourceKey));
+  const unknown = accountNames.find((account) => !available.has(account));
+  if (unknown) throw new InputError(`La caja ${unknown} no existe en los registros sincronizados de este visualizador.`);
+  const occupied = currentTeams.find((team) => team.id !== editingId && team.sourceKey === sourceKey && team.accountNames.some((account) => accountNames.includes(account)));
+  if (occupied) throw new InputError(`Una de las cajas seleccionadas ya pertenece al equipo ${occupied.name}.`);
+  return { sourceKey, name, accountNames };
+}
+
 app.get('/api/viewers', requireAuth, (_req, res) => res.json(publicViewers()));
 app.get('/api/health', requireAuth, (req, res) => { const key = requestedViewer(req.query.sourceKey ?? 'martin'); if (!key) return res.status(400).json({ error: 'Visualizador inválido.' }); res.json({ apiConfigured: Boolean(viewerToken(key)), databaseConfigured: isDatabaseConfigured(), provider: 'hg-trpc' }); });
+app.get('/api/accounts', requireAuth, async (req, res) => { const sourceKey = requestedViewer(req.query.sourceKey ?? 'martin'); if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' }); res.json(await accountsForViewer(sourceKey)); });
+app.get('/api/teams', requireAuth, async (req, res) => { const sourceKey = requestedViewer(req.query.sourceKey ?? 'martin'); if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' }); res.json(teamsForViewer(await readConfig(), sourceKey)); });
+app.post('/api/teams', requireAuth, async (req, res, next) => {
+  try {
+    const sourceKey = requestedViewer(req.body?.sourceKey ?? 'martin');
+    if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' });
+    const config = await readConfig();
+    const team = await teamFromRequest(sourceKey, req.body, config.teams);
+    const created: DatabaseTeam = { id: randomBytes(12).toString('hex'), ...team };
+    const updated = { ...config, teams: [...config.teams, created] };
+    await mutateStore({ config: updated });
+    res.status(201).json(created);
+  } catch (error) { if (error instanceof InputError) return res.status(400).json({ error: error.message }); next(error); }
+});
+app.put('/api/teams/:id', requireAuth, async (req, res, next) => {
+  try {
+    const sourceKey = requestedViewer(req.body?.sourceKey ?? 'martin');
+    if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' });
+    const id = String(req.params.id);
+    const config = await readConfig();
+    const existing = config.teams.find((team) => team.id === id && team.sourceKey === sourceKey);
+    if (!existing) return res.status(404).json({ error: 'No se encontró el equipo.' });
+    const team = await teamFromRequest(sourceKey, req.body, config.teams, id);
+    const updatedTeam: DatabaseTeam = { id, ...team };
+    await mutateStore({ config: { ...config, teams: config.teams.map((item) => item.id === id ? updatedTeam : item) } });
+    res.json(updatedTeam);
+  } catch (error) { if (error instanceof InputError) return res.status(400).json({ error: error.message }); next(error); }
+});
+app.delete('/api/teams/:id', requireAuth, async (req, res, next) => {
+  try {
+    const sourceKey = requestedViewer(req.query.sourceKey ?? 'martin');
+    if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' });
+    const id = String(req.params.id);
+    const config = await readConfig();
+    if (!config.teams.some((team) => team.id === id && team.sourceKey === sourceKey)) return res.status(404).json({ error: 'No se encontró el equipo.' });
+    await mutateStore({ config: { ...config, teams: config.teams.filter((team) => team.id !== id) } });
+    res.json({ deleted: true });
+  } catch (error) { next(error); }
+});
 app.get('/api/config', requireAuth, async (_req, res) => res.json(await readConfig()));
 app.get('/api/sync/status', requireAuth, async (req, res) => {
   const key = requestedViewer(req.query.sourceKey ?? 'martin'); if (!key) return res.status(400).json({ error: 'Visualizador inválido.' });
   const state = await readSyncState(key);
   res.json({ latestRecordDate: state.latestRecordDate, status: syncRunning.has(key) ? 'sincronizando' : state.status === 'sincronizando' ? 'pausado' : state.status, page: state.page, checkpoint: state.syncCheckpoint ? { from: state.syncCheckpoint.from, to: state.syncCheckpoint.to, page: state.syncCheckpoint.page } : undefined, error: state.error });
 });
-app.put('/api/config', requireAuth, async (req, res) => { const current=await readConfig(), update=req.body as Partial<AuditConfig>; const config={...current,...update,walletRate:update.walletRate ?? current.walletRate,capRates:{...current.capRates,...update.capRates},contractedRates:{...current.contractedRates,...update.contractedRates},accountRates:update.accountRates ?? current.accountRates}; await mutateStore({ config }); res.json(config); });
+app.put('/api/config', requireAuth, async (req, res) => { const current=await readConfig(), update=req.body as Partial<AuditConfig>; const config={...current,...update,walletRate:update.walletRate ?? current.walletRate,capRates:{...current.capRates,...update.capRates},contractedRates:{...current.contractedRates,...update.contractedRates},accountRates:update.accountRates ?? current.accountRates,teams:current.teams}; await mutateStore({ config }); res.json(config); });
 app.get('/api/audit', requireAuth, async (req, res) => { const sourceKey = requestedViewer(req.query.sourceKey ?? 'martin'); if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' }); const config=await readConfig(); const query={ sourceKey, from: String(req.query.from ?? ''), to: String(req.query.to ?? ''), query: String(req.query.q ?? ''), onlyDeviation: req.query.onlyDeviation === '1', capRates: config.capRates }; if (isDatabaseConfigured()) { const [records, summary] = await Promise.all([readDatabaseTransfers(query), readDatabaseAuditSummary(query)]); res.json({ transfers: records.map((item) => audit(item, config)), summary }); return; } const store=await readStore(); const transfers=filterAudits(store,req.query,sourceKey); res.json({transfers,summary:summary(transfers)}); });
 app.get('/api/billing/viewer', requireAuth, async (req, res) => { const sourceKey = requestedViewer(req.query.sourceKey ?? 'martin'); if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' }); const from = req.query.from, to = req.query.to; if (!validDate(from) || !validDate(to) || from > to) return res.status(400).json({ error: 'Indicá un rango de fechas válido.' }); if (isDatabaseConfigured()) return res.json(await readDatabaseViewerBilling(sourceKey, from, to)); const store = await readStore(); const grouped = new Map<string, {date:string;amount:number;walletFee:number;platformFee:number;globalFee:number;count:number}>(); for (const item of store.transfers) { const date = item.occurredAt.slice(0,10); if ((item.sourceKey ?? 'martin') !== sourceKey || item.direction !== 'IN' || date < from || date > to) continue; const row = grouped.get(date) ?? { date, amount:0, walletFee:0, platformFee:0, globalFee:0, count:0 }; row.amount += item.transferredAmount ?? item.amount; row.walletFee += item.networkFee; row.platformFee += item.platformFee; row.globalFee += item.globalFee; row.count++; grouped.set(date,row); } res.json([...grouped.values()].sort((a,b)=>a.date.localeCompare(b.date))); });
+app.get('/api/weekly-closures', requireAuth, async (req, res, next) => {
+  try {
+    const sourceKey = requestedViewer(req.query.sourceKey ?? 'martin');
+    if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' });
+    const weekEnding = String(req.query.weekEnding ?? '');
+    if (!validDate(weekEnding)) return res.status(400).json({ error: 'Indicá el jueves de cierre.' });
+    const defaults = closureDefaults();
+    const biPrice = req.query.biPrice === undefined ? defaults.biPrice : asNumber(req.query.biPrice);
+    const ratePercent = req.query.ratePercent === undefined ? defaults.ratePercent : asNumber(req.query.ratePercent);
+    if (biPrice <= 0 || ratePercent < 0 || ratePercent > 100) return res.status(400).json({ error: 'Revisá el precio BI y el porcentaje.' });
+    res.json(await weeklyClosures(sourceKey, weekEnding, biPrice, ratePercent, String(req.query.account ?? '').trim()));
+  } catch (error) { next(error); }
+});
+app.post('/api/weekly-closures/telegram', requireAuth, async (req, res, next) => {
+  try {
+    const sourceKey = requestedViewer(req.body?.sourceKey ?? 'martin');
+    if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' });
+    const weekEnding = String(req.body?.weekEnding ?? '');
+    if (!validDate(weekEnding)) return res.status(400).json({ error: 'Indicá el jueves de cierre.' });
+    const defaults = closureDefaults();
+    const biPrice = req.body?.biPrice === undefined ? defaults.biPrice : asNumber(req.body.biPrice);
+    const ratePercent = req.body?.ratePercent === undefined ? defaults.ratePercent : asNumber(req.body.ratePercent);
+    if (biPrice <= 0 || ratePercent < 0 || ratePercent > 100) return res.status(400).json({ error: 'Revisá el precio BI y el porcentaje.' });
+    const account = String(req.body?.account ?? '').trim();
+    const report = await weeklyClosures(sourceKey, weekEnding, biPrice, ratePercent, account);
+    const requestedClient = String(req.body?.client ?? '').trim();
+    const closures = requestedClient ? report.closures.filter((closure) => closure.client === requestedClient) : report.closures;
+    if (closures.length === 0) return res.status(404).json({ error: requestedClient ? 'No se encontró ese equipo en el cierre.' : 'No hay transferencias para esta semana.' });
+    const mode = req.body?.mode === 'photo' ? 'photo' : 'text';
+    if (mode === 'photo') {
+      if (closures.length !== 1) return res.status(400).json({ error: 'La imagen se envía de a un cliente por vez.' });
+      const match = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(String(req.body?.imageDataUrl ?? ''));
+      if (!match) return res.status(400).json({ error: 'La imagen PNG no es válida.' });
+      const photo = Buffer.from(match[1], 'base64');
+      if (photo.length === 0 || photo.length > 4_000_000) return res.status(400).json({ error: 'La imagen debe pesar menos de 4 MB.' });
+      const form = new FormData();
+      form.append('chat_id', telegramChatId);
+      form.append('caption', `Equipo ${closures[0].client} · ${weekLabel(report.from, report.to)} · Total ${closures[0].totalUsd.toLocaleString('es-AR', { style: 'currency', currency: 'USD' })}`);
+      form.append('photo', new Blob([photo], { type: 'image/png' }), `cierre-${report.to}-${closures[0].client.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}.png`);
+      await callTelegram('sendPhoto', form);
+      return res.json({ sent: 1, mode });
+    }
+    let sent = 0;
+    for (const closure of closures) sent += await sendTelegramText(closure.message);
+    res.json({ sent, mode });
+  } catch (error) { next(error); }
+});
 app.post('/api/transfers/import', requireAuth, async (req, res) => { const sourceKey = requestedViewer(req.body?.sourceKey ?? 'martin'); if (!sourceKey) return res.status(400).json({ error: 'Visualizador inválido.' }); const list=(req.body as {transfers?:unknown}).transfers; if(!Array.isArray(list))return res.status(400).json({error:'Esperaba un arreglo transfers.'}); await mutateStore({ sourceKey, transfers: records(list).map((raw) => ({ ...normalize(raw), sourceKey })) }); res.status(201).json({imported:list.length}); });
 app.post('/api/sync', requireAuth, async (req, res, next) => {
   const sourceKey = requestedViewer(req.body?.sourceKey ?? 'martin');
